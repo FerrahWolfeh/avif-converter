@@ -23,7 +23,7 @@ pub fn parse_files(paths: &[PathBuf], depth: Option<usize>) -> Vec<ImageFile> {
                     .into_iter()
                     .filter_map(|e| e.ok())
                     .filter(|e| e.path().is_file())
-                    .filter_map(|entry| ImageFile::new_from_path(&entry.path()).ok())
+                    .filter_map(|entry| ImageFile::new_from_path(entry.path()).ok())
                     .collect::<Vec<ImageFile>>()
             } else if item.is_file() {
                 ImageFile::new_from_path(item).ok().into_iter().collect()
