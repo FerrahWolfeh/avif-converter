@@ -113,9 +113,10 @@ impl EncodeFuncs for Avif {
 
         let con = console.finish_spinner(&format!("Found {psize} files."));
 
-        let job_num = calculate_tread_count(globals.threads, psize);
-
-        let pool = ThreadPool::with_name("Encoder Thread".to_string(), job_num.spawn_threads);
+        // Use batch_size if specified, otherwise process all at once
+        let batch_size = globals.batch_size.unwrap_or(psize);
+        
+        let job_num = calculate_tread_count(globals.threads, batch_size.min(psize));
 
         let initial_size: u64 = paths.iter().map(|item| item.metadata.size).sum();
 
@@ -123,56 +124,63 @@ impl EncodeFuncs for Avif {
 
         let start = Instant::now();
 
-        for mut item in paths.drain(..) {
-            let globals = globals.clone();
-            pool.execute(move || {
-                Globals::set_encoder_priority(globals.priority);
-                let enc_start = Instant::now();
+        // Process images in batches to limit memory usage
+        for chunk in paths.chunks(batch_size) {
+            let pool = ThreadPool::with_name("Encoder Thread".to_string(), job_num.spawn_threads);
 
-                let bar = if globals.quiet {
-                    None
-                } else {
-                    Some(PROGRESS_BAR.clone())
-                };
+            for item in chunk {
+                let mut item = item.clone(); // Clone only the metadata, not the image data initially
+                let globals = globals.clone();
+                
+                pool.execute(move || {
+                    Globals::set_encoder_priority(globals.priority);
+                    let enc_start = Instant::now();
 
-                if let Ok(r_size) = item.convert_to_avif_stored(
-                    globals.quality,
-                    globals.speed,
-                    job_num.task_threads,
-                    globals.bit_depth,
-                    globals.remove_alpha,
-                    bar,
-                ) {
-                    SUCCESS_COUNT.fetch_add(1, Ordering::SeqCst);
-                    FINAL_STATS.fetch_add(r_size, Ordering::SeqCst);
-                }
+                    let bar = if globals.quiet {
+                        None
+                    } else {
+                        Some(PROGRESS_BAR.clone())
+                    };
 
-                if !self.benchmark {
-                    item.save_avif(None, globals.name_type, globals.keep)
-                        .unwrap();
-                }
+                    if let Ok(r_size) = item.convert_to_avif_stored(
+                        globals.quality,
+                        globals.speed,
+                        job_num.task_threads,
+                        globals.bit_depth,
+                        globals.remove_alpha,
+                        bar,
+                    ) {
+                        SUCCESS_COUNT.fetch_add(1, Ordering::SeqCst);
+                        FINAL_STATS.fetch_add(r_size, Ordering::SeqCst);
+                    }
 
-                trace!(
-                    "Finished encoding: {} | {:?} | {:?}",
-                    item.original_name(),
-                    enc_start.elapsed().bold().cyan(),
-                    start.elapsed().bold().green()
-                );
+                    if !self.benchmark {
+                        item.save_avif(None, globals.name_type, globals.keep)
+                            .unwrap();
+                    }
 
-                drop(item);
-
-                ITEMS_PROCESSED.fetch_add(1, Ordering::SeqCst);
-
-                if globals.quiet {
-                    debug!(
-                        "Items Processed: {}",
-                        ITEMS_PROCESSED.load(Ordering::Relaxed)
+                    trace!(
+                        "Finished encoding: {} | {:?} | {:?}",
+                        item.original_name(),
+                        enc_start.elapsed().bold().cyan(),
+                        start.elapsed().bold().green()
                     );
-                }
-            });
-        }
 
-        pool.join();
+                    drop(item);
+
+                    ITEMS_PROCESSED.fetch_add(1, Ordering::SeqCst);
+
+                    if globals.quiet {
+                        debug!(
+                            "Items Processed: {}",
+                            ITEMS_PROCESSED.load(Ordering::Relaxed)
+                        );
+                    }
+                });
+            }
+
+            pool.join();
+        }
 
         let elapsed = start.elapsed();
 
