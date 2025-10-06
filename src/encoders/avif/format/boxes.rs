@@ -606,14 +606,14 @@ impl<'data> MpegBox for IlocBox<'data> {
         + 1 // base_offset_size, reserved
         + 2 // num items
         + self.items.iter().map(|i| ( // for each item
-            (2 // id
+            2 // id
             + 2) // base_offset_size
             + 2 // extent count
             + i.extents.len() * ( // for each extent
                4 // extent_offset
                + 4 // extent_len
             )
-        )).sum::<usize>()
+        ).sum::<usize>()
     }
 
     fn write<B: WriterBackend>(&self, w: &mut Writer<B>) -> Result<(), B::Error> {
