@@ -5,6 +5,7 @@
 This is a Rust-based command-line tool for batch converting images to the AVIF format. The application supports converting various image formats (JPEG, PNG, WebP, BMP) to AVIF with customizable quality, speed, and bit depth settings.
 
 ### Key Features
+
 - **Batch Conversion**: Convert multiple images or entire directories
 - **File Watching**: Watch directories for new images and automatically convert them
 - **Quality Control**: Adjustable quality (1-100) and speed (1-10) settings
@@ -16,7 +17,7 @@ This is a Rust-based command-line tool for batch converting images to the AVIF f
 
 ## Project Structure
 
-```
+```shell
 src/
 ├── main.rs           # Entry point
 ├── cli/              # Command-line interface definitions
@@ -48,10 +49,12 @@ src/
 ## Building and Running
 
 ### Dependencies
+
 - Rust toolchain (edition 2021)
 - Cargo package manager
 
 ### Build Commands
+
 ```bash
 # Development build
 cargo build
@@ -64,11 +67,13 @@ cargo install --path .
 ```
 
 ### Key Features Flags
+
 - `ssim`: Enable SSIM/PSNR quality analysis (enabled by default)
 
 ## Usage
 
 ### Basic Conversion
+
 ```bash
 # Convert a single file
 avif-converter avif input.jpg
@@ -81,6 +86,7 @@ avif-converter avif --quality 85 --speed 6 input.png
 ```
 
 ### Advanced Options
+
 ```bash
 # Convert with specific bit depth (8, 10, or 12)
 avif-converter avif --bit-depth 12 input.png
@@ -96,6 +102,7 @@ avif-converter watch /path/to/images/
 ```
 
 ### Naming Strategies
+
 - `--name-type md5` (default): Hash output filename with MD5
 - `--name-type sha256`: Hash output filename with SHA256
 - `--name-type blake2`: Hash output filename with Blake2
@@ -105,20 +112,24 @@ avif-converter watch /path/to/images/
 ## Development Guidelines
 
 ### Code Structure
+
 1. **Modular Design**: Separate concerns into modules (CLI, encoding, file handling)
 2. **Error Handling**: Use `color_eyre` for comprehensive error reporting
 3. **Performance**: Utilize thread pools for parallel processing
 4. **Safety**: Atomic operations for shared state in multithreaded contexts
 
 ### Testing
+
 The project currently lacks explicit unit tests but has a comprehensive integration-style command structure.
 
 ### Logging
+
 Uses the `log` and `env_logger` crates for debug and trace level logging.
 
 ## Key Implementation Details
 
 ### Encoding Process
+
 1. Image files are loaded and decoded using the `image` crate
 2. Images are processed with optional alpha channel handling
 3. AVIF encoding is performed using the custom `rav1e`-based encoder
@@ -126,11 +137,13 @@ Uses the `log` and `env_logger` crates for debug and trace level logging.
 5. Optional original file removal after successful conversion
 
 ### Threading Model
+
 - Uses `threadpool` crate for managing encoder threads
 - Configurable thread count with automatic CPU core detection
 - Thread priority settings for performance tuning
 
 ### File Watching
+
 - Implemented using the `notify` crate
 - Watches directories recursively for new image files
 - Automatically converts newly added images
@@ -138,10 +151,12 @@ Uses the `log` and `env_logger` crates for debug and trace level logging.
 ## Configuration
 
 ### Cargo.toml Features
+
 - `ssim`: Enables SSIM/PSNR quality measurement features
 - Default features include SSIM support
 
 ### Runtime Configuration
+
 - Quality: 1-100 (default: 70)
 - Speed: 1-10 (default: 4)
 - Bit Depth: 8, 10, 12 (default: 10)
@@ -151,5 +166,6 @@ Uses the `log` and `env_logger` crates for debug and trace level logging.
 ## Desktop Integration
 
 ### Services
+
 - Includes `.desktop` files for GUI integration
 - Supports desktop notifications via `notify-rust`
