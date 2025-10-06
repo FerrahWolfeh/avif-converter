@@ -31,6 +31,14 @@ pub struct ImageFile {
     pub width: u32,
 }
 
+impl Drop for ImageFile {
+    fn drop(&mut self) {
+        // Explicitly clear large data structures on drop to aid memory management
+        self.encoded_data.clear();
+        self.exif_data.clear();
+    }
+}
+
 impl ImageFile {
     pub fn new_from_path(path: &Path) -> Result<Self> {
         debug!("Initializing file {path:?}");
@@ -155,6 +163,10 @@ impl ImageFile {
         self.load_image_data_from_reader(img_reader, format, remove_alpha)
     }
 
+    pub fn is_loaded(&self) -> bool {
+        !self.bitmap.as_bytes().is_empty()
+    }
+
     pub fn convert_to_avif_stored(
         &mut self,
         quality: u8,
@@ -164,7 +176,7 @@ impl ImageFile {
         remove_alpha: bool,
         progress: Option<ProgressBar>,
     ) -> Result<u64> {
-        if self.bitmap.as_bytes().is_empty() {
+        if !self.is_loaded() {
             self.load_image_data(remove_alpha)?;
         }
 
