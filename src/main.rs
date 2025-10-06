@@ -20,10 +20,9 @@ fn main() -> Result<()> {
     color_eyre::install()?;
     env_logger::builder().format_timestamp(None).init();
     let args: Args = Args::init();
-    let globals = args.clone(); // Inneficient as fuck but whatever
 
     match args.command {
-        Commands::Avif(dtd) => dtd.run_conv(&globals),
-        Commands::Watch(dtd) => dtd.watch_folder(&globals),
+        Commands::Avif(ref dtd) => dtd.clone().run_conv(&args),
+        Commands::Watch(ref dtd) => dtd.clone().watch_folder(&args),
     }
 }
