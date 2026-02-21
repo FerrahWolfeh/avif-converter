@@ -6,6 +6,7 @@ use walkdir::WalkDir;
 
 use crate::image_file::ImageFile;
 
+#[allow(dead_code)]
 pub static PROGRESS_BAR: Lazy<ProgressBar> =
     Lazy::new(|| ProgressBar::new(0).with_style(bar_style()));
 
@@ -34,6 +35,7 @@ pub fn parse_files(paths: &[PathBuf], depth: Option<usize>) -> Vec<ImageFile> {
         .collect()
 }
 
+#[allow(dead_code)]
 pub fn bar_style() -> ProgressStyle {
     let template = "{spinner:.red.bold} {elapsed_precise:.bold} [{wide_bar:.blue.bold}] {percent:.bold} {pos:.bold} (eta. {eta})";
 

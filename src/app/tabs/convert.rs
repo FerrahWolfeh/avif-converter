@@ -1,0 +1,329 @@
+//! Convert tab — renders the per-file size-delta table and totals bar.
+
+use bytesize::ByteSize;
+use ratatui::{
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState},
+    Frame,
+};
+
+use crate::app::{App, RowState};
+
+// ─── Spinner ────────────────────────────────────────────────────────────────
+
+/// Braille spinner — each tick advances one step.
+const SPINNER: &[char] = &['⣾', '⣽', '⣻', '⢿', '⡿', '⣟', '⣯', '⣷'];
+
+fn spinner_char(tick: u64) -> char {
+    SPINNER[(tick as usize) % SPINNER.len()]
+}
+
+// ─── Colour helpers ─────────────────────────────────────────────────────────
+
+fn delta_color(orig: u64, enc: u64) -> (String, Color) {
+    if orig == 0 {
+        return ("  n/a".to_string(), Color::DarkGray);
+    }
+    let pct = (enc as f64 / orig as f64) * 100.0 - 100.0;
+    if pct <= 0.0 {
+        (format!("{pct:+.1}%"), Color::Green)
+    } else {
+        (format!("{pct:+.1}%"), Color::Red)
+    }
+}
+
+/// A compact mini-bar showing % reduction (0-100%) as filled braille blocks.
+fn size_bar(orig: u64, enc: u64, width: usize) -> String {
+    if orig == 0 || width == 0 {
+        return " ".repeat(width);
+    }
+    let pct = 1.0 - (enc as f64 / orig as f64);
+    let pct = pct.clamp(0.0, 1.0);
+    let filled = (pct * width as f64).round() as usize;
+    let empty = width.saturating_sub(filled);
+    format!("{}{}", "█".repeat(filled), "░".repeat(empty))
+}
+
+// ─── Layout ─────────────────────────────────────────────────────────────────
+
+pub fn draw_convert(f: &mut Frame, area: Rect, app: &App) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(3),    // file table
+            Constraint::Length(3), // totals bar
+        ])
+        .split(area);
+
+    draw_file_table(f, chunks[0], app);
+    draw_totals(f, chunks[1], app);
+}
+
+// ─── File table ─────────────────────────────────────────────────────────────
+
+fn draw_file_table(f: &mut Frame, area: Rect, app: &App) {
+    let header_style = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+
+    let header = Row::new(vec![
+        Cell::from("Filename").style(header_style),
+        Cell::from("Original").style(header_style),
+        Cell::from("Encoded").style(header_style),
+        Cell::from("Reduction").style(header_style),
+        Cell::from("Δ %").style(header_style),
+        Cell::from("Time").style(header_style),
+        Cell::from("Status").style(header_style),
+    ])
+    .height(1)
+    .bottom_margin(0);
+
+    let available_w = area.width.saturating_sub(2 + 12 + 12 + 14 + 7 + 8 + 12 + 6) as usize;
+    let name_w = available_w.max(16);
+
+    let rows: Vec<Row> = app
+        .rows
+        .iter()
+        .map(|row| match &row.state {
+            RowState::Queued => {
+                let name = truncate(&row.name, name_w);
+                let orig_str = if row.orig_size > 0 {
+                    ByteSize::b(row.orig_size).to_string()
+                } else {
+                    "—".to_string()
+                };
+                Row::new(vec![
+                    Cell::from(name).style(Style::default().fg(Color::DarkGray)),
+                    Cell::from(orig_str).style(Style::default().fg(Color::DarkGray)),
+                    Cell::from("—").style(Style::default().fg(Color::DarkGray)),
+                    Cell::from("░░░░░░░░░░░░").style(Style::default().fg(Color::DarkGray)),
+                    Cell::from("—  ").style(Style::default().fg(Color::DarkGray)),
+                    Cell::from("—").style(Style::default().fg(Color::DarkGray)),
+                    Cell::from(Span::styled("queued", Style::default().fg(Color::DarkGray))),
+                ])
+            }
+
+            RowState::Encoding { since } => {
+                let elapsed = since.elapsed();
+                let spin = spinner_char(app.tick);
+                let name = truncate(&row.name, name_w);
+                let orig_str = if row.orig_size > 0 {
+                    ByteSize::b(row.orig_size).to_string()
+                } else {
+                    "—".to_string()
+                };
+                // Animate the reduction bar with a "scanning" effect.
+                let scan_pos = (app.tick as usize / 2) % 13;
+                let bar: String = (0..12)
+                    .map(|i| if i == scan_pos % 12 { '▓' } else { '░' })
+                    .collect();
+
+                Row::new(vec![
+                    Cell::from(name).style(
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Cell::from(orig_str).style(Style::default().fg(Color::Blue)),
+                    Cell::from("—"),
+                    Cell::from(bar).style(Style::default().fg(Color::Yellow)),
+                    Cell::from("—  "),
+                    Cell::from(format!("{:.1}s", elapsed.as_secs_f32()))
+                        .style(Style::default().fg(Color::DarkGray)),
+                    Cell::from(Span::styled(
+                        format!("{spin} encoding"),
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                ])
+            }
+
+            RowState::Done {
+                orig,
+                enc,
+                elapsed,
+                ssim,
+                psnr,
+            } => {
+                let name = truncate(&row.name, name_w);
+                let (delta_str, delta_col) = delta_color(*orig, *enc);
+                let bar = size_bar(*orig, *enc, 12);
+                let bar_col = if *enc < *orig {
+                    Color::Green
+                } else {
+                    Color::Red
+                };
+
+                let status_text = match (ssim, psnr) {
+                    (Some(s), Some(p)) => format!("✓  {s:.3} / {p:.1}dB"),
+                    _ => "✓".to_string(),
+                };
+
+                Row::new(vec![
+                    Cell::from(name).style(Style::default().fg(Color::White)),
+                    Cell::from(ByteSize::b(*orig).to_string())
+                        .style(Style::default().fg(Color::Blue)),
+                    Cell::from(ByteSize::b(*enc).to_string())
+                        .style(Style::default().fg(Color::Green)),
+                    Cell::from(bar).style(Style::default().fg(bar_col)),
+                    Cell::from(delta_str)
+                        .style(Style::default().fg(delta_col).add_modifier(Modifier::BOLD)),
+                    Cell::from(format!("{:.2?}", elapsed))
+                        .style(Style::default().fg(Color::DarkGray)),
+                    Cell::from(Span::styled(status_text, Style::default().fg(Color::Green))),
+                ])
+            }
+
+            RowState::Error(msg) => {
+                let name = truncate(&row.name, name_w);
+                Row::new(vec![
+                    Cell::from(name).style(Style::default().fg(Color::Red)),
+                    Cell::from("—"),
+                    Cell::from("—"),
+                    Cell::from("████████████").style(Style::default().fg(Color::Red)),
+                    Cell::from("—  "),
+                    Cell::from("—"),
+                    Cell::from(Span::styled(
+                        format!("✗ {}", truncate(msg, 28)),
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                    )),
+                ])
+            }
+        })
+        .collect();
+
+    let widths = [
+        Constraint::Min(16),
+        Constraint::Length(12),
+        Constraint::Length(12),
+        Constraint::Length(14),
+        Constraint::Length(7),
+        Constraint::Length(8),
+        Constraint::Min(12),
+    ];
+
+    let table = Table::new(rows, widths)
+        .header(header)
+        .block(
+            Block::default()
+                .title(Span::styled(
+                    " Files ",
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::DarkGray)),
+        )
+        .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+        .column_spacing(1);
+
+    f.render_stateful_widget(table, area, &mut TableState::default());
+}
+
+// ─── Totals bar ─────────────────────────────────────────────────────────────
+
+fn draw_totals(f: &mut Frame, area: Rect, app: &App) {
+    let done = app.done_count;
+    let total = app.total_files;
+    let errors = app.error_count;
+
+    // Overall progress fraction for a mini progress bar.
+    let frac = if total > 0 {
+        done as f64 / total as f64
+    } else {
+        0.0
+    };
+    let bar_w = 10usize;
+    let filled = (frac * bar_w as f64).round() as usize;
+    let progress_bar: String = format!(
+        "[{}{}]",
+        "█".repeat(filled),
+        "░".repeat(bar_w.saturating_sub(filled))
+    );
+
+    let ratio_str = if app.total_orig > 0 {
+        let pct = (app.total_enc as f64 / app.total_orig as f64) * 100.0 - 100.0;
+        let ratio = app.total_orig as f64 / app.total_enc.max(1) as f64;
+        format!(
+            "{}  ->  {}  ({:+.1}%,  ~{:.1}x smaller)",
+            ByteSize::b(app.total_orig),
+            ByteSize::b(app.total_enc),
+            pct,
+            ratio,
+        )
+    } else {
+        String::new()
+    };
+
+    let elapsed_str = if let Some(d) = app.run_elapsed {
+        format!("  Done in {d:.2?}")
+    } else if done > 0 {
+        "  In progress".to_string()
+    } else {
+        "  Starting...".to_string()
+    };
+
+    let err_str = if errors > 0 {
+        format!("  ! {errors} error(s)")
+    } else {
+        String::new()
+    };
+
+    let ratio_col = if app.total_enc < app.total_orig.max(1) {
+        Color::Green
+    } else if app.total_orig == 0 {
+        Color::DarkGray
+    } else {
+        Color::Red
+    };
+
+    let line = Line::from(vec![
+        Span::styled("  ", Style::default()),
+        Span::styled(progress_bar, Style::default().fg(Color::Cyan)),
+        Span::styled("  Files: ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!("{done}/{total}"),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("   "),
+        Span::styled(ratio_str, Style::default().fg(ratio_col)),
+        Span::styled(elapsed_str, Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            err_str,
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ),
+    ]);
+
+    let border_col = if app.pipeline_done {
+        Color::Green
+    } else if done > 0 {
+        Color::Yellow
+    } else {
+        Color::DarkGray
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(border_col));
+
+    f.render_widget(Paragraph::new(line).block(block), area);
+}
+
+// ─── Helpers ────────────────────────────────────────────────────────────────
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        format!(
+            "{}…",
+            s.chars().take(max.saturating_sub(1)).collect::<String>()
+        )
+    }
+}

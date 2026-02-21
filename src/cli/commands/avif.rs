@@ -1,343 +1,185 @@
-use std::{path::PathBuf, process::exit, sync::atomic::Ordering, time::Instant};
+use std::path::PathBuf;
+use std::sync::mpsc;
 
 use bytesize::ByteSize;
 use clap::Args;
 use color_eyre::eyre::bail;
-use log::{debug, trace};
-use owo_colors::OwoColorize;
-use threadpool::ThreadPool;
-
-use crate::{
-    cli::{Args as Globals, FINAL_STATS, ITEMS_PROCESSED, SUCCESS_COUNT},
-    console::ConsoleMsg,
-    image_file::ImageFile,
-    utils::{calculate_tread_count, parse_files, sys_threads, PROGRESS_BAR},
-};
-
-#[cfg(feature = "ssim")]
-use crate::ssim::{calculate_psnr, calculate_ssim_and_diff, overlay_images};
-
-#[cfg(feature = "ssim")]
-use image::ImageFormat;
-
 use color_eyre::Result;
+use log::debug;
+use owo_colors::OwoColorize;
 
-use super::EncodeFuncs;
+use crate::cli::Args as Globals;
+use crate::core::pipeline::{run_pipeline, ConvEvent, EncodeOpts};
 
 #[derive(Args, Debug, Clone)]
 #[clap(author, about, long_about = None)]
 pub struct Avif {
-    /// File or directory containing images to convert
+    /// File or directory containing images to convert.
     #[clap(value_name = "PATH", required = true)]
     pub path: Vec<PathBuf>,
 
-    /// How deep to search for images in directories
-    #[clap(long = "depth", long, value_name = "LEVEL")]
+    /// How deep to search for images in directories.
+    #[clap(long, value_name = "LEVEL")]
     pub depth: Option<usize>,
 
-    /// Enable benchmark mode
-    #[clap(
-        long,
-        default_value_t = false,
-        conflicts_with = "name_type",
-        conflicts_with = "keep",
-        conflicts_with = "output_file",
-        global = true
-    )]
+    /// Benchmark mode: encode but do not write output files.
+    #[clap(long, default_value_t = false, conflicts_with = "output_file")]
     pub benchmark: bool,
 
+    /// Write the converted file to a specific path (single-file mode only).
     #[clap(short, long, conflicts_with = "name_type", value_name = "OUTPUT")]
     pub output_file: Option<PathBuf>,
 
-    /// Send a notification to the desktop when all jobs are finished
+    /// Send a desktop notification when all jobs finish.
     #[clap(short = 'N', long, default_value_t = false)]
     pub notify: bool,
 
-    /// Measure SSIM of encoded vs original image.
+    /// Compute SSIM and PSNR for the encoded image.
     #[cfg(feature = "ssim")]
-    #[clap(long = "ssim", default_value_t = false)]
+    #[clap(long, default_value_t = false)]
     pub ssim: bool,
 
-    /// Save SSIM difference as an image along with the encoded file.
+    /// Save the SSIM difference heatmap next to the encoded file.
     #[cfg(feature = "ssim")]
-    #[clap(long = "ssim_save", default_value_t = false, requires = "ssim")]
+    #[clap(long, default_value_t = false, requires = "ssim")]
     pub ssim_save: bool,
 
-    /// SSIM window size. Lower values may speed up SSIM calculation, but will sometimes decrease precision.
+    /// Window size for SSIM calculation.
     #[cfg(feature = "ssim")]
-    #[clap(long = "window_size", default_value_t = 8, requires = "ssim")]
+    #[clap(long, default_value_t = 8, requires = "ssim")]
     pub window_size: u8,
 }
 
-impl EncodeFuncs for Avif {
-    fn run_conv(self, globals: &Globals) -> Result<()> {
-        let console = ConsoleMsg::new(globals.quiet, self.notify);
-        let error_con = ConsoleMsg::new(globals.quiet, self.notify);
+impl super::RunCmd for Avif {
+    fn run(self, globals: &Globals) -> Result<()> {
+        if self.path.len() > 1 && self.output_file.is_some() {
+            bail!("Cannot use --output-file with multiple inputs");
+        }
 
-        let l_size = self.path.len();
-
-        debug!("Entry Count: {l_size}");
-        debug!("Entries: {:?}", &self.path);
-
-        let u = if l_size > 1 || self.path[0].is_dir() {
-            self.batch_conv(console, globals)
-        } else {
-            self.single_file_conv(console, globals)
+        let opts = EncodeOpts {
+            quality: globals.quality,
+            speed: globals.speed,
+            bit_depth: globals.bit_depth,
+            threads: globals.threads,
+            name_type: globals.name_type,
+            keep: globals.keep,
+            remove_alpha: globals.remove_alpha,
+            benchmark: self.benchmark,
+            output_file: self.output_file.clone(),
+            depth: self.depth,
+            priority: globals.priority,
+            quiet: globals.quiet,
+            #[cfg(feature = "ssim")]
+            ssim: self.ssim,
+            #[cfg(feature = "ssim")]
+            ssim_save: self.ssim_save,
+            #[cfg(feature = "ssim")]
+            window_size: self.window_size,
         };
 
-        if let Err(error) = u {
-            error_con.notify_error(&error.to_string())?;
-            exit(1);
-        }
+        let (tx, rx) = mpsc::channel::<ConvEvent>();
+        let paths = self.path.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = run_pipeline(&paths, opts, tx) {
+                debug!("Pipeline error: {e}");
+            }
+        });
 
-        Ok(())
-    }
+        let mut total_files = 0usize;
+        let mut success = 0usize;
+        let mut total_orig = 0u64;
+        let mut total_enc = 0u64;
 
-    fn batch_conv(self, console: ConsoleMsg, globals: &Globals) -> Result<()> {
-        if self.output_file.is_some() {
-            bail!("Cannot assign an output file to a directory")
-        }
-
-        let mut console = console;
-        console.set_spinner("Searching for files...");
-
-        let mut paths = parse_files(&self.path, self.depth);
-        let psize = paths.len();
-
-        if psize == 0 {
-            console.finish_spinner("No image files found to convert.");
-            return Ok(());
-        }
-
-        paths.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
-
-        let con = console.finish_spinner(&format!("Found {psize} files."));
-
-        // Use batch_size if specified, otherwise process all at once
-        let batch_size = globals.batch_size.unwrap_or(psize);
-
-        let job_num = calculate_tread_count(globals.threads, batch_size.min(psize));
-
-        let initial_size: u64 = paths.iter().map(|item| item.metadata.size).sum();
-
-        con.setup_bar(psize as u64);
-
-        let start = Instant::now();
-
-        // Process images in batches to limit memory usage
-        for chunk in paths.chunks(batch_size) {
-            let pool = ThreadPool::with_name("Encoder Thread".to_string(), job_num.spawn_threads);
-
-            for item in chunk {
-                let mut item = item.clone(); // Clone only the metadata, not the image data initially
-                let globals = globals.clone();
-
-                pool.execute(move || {
-                    Globals::set_encoder_priority(globals.priority);
-                    let enc_start = Instant::now();
-
-                    let bar = if globals.quiet {
-                        None
-                    } else {
-                        Some(PROGRESS_BAR.clone())
-                    };
-
-                    if let Ok(r_size) = item.convert_to_avif_stored(
-                        globals.quality,
-                        globals.speed,
-                        job_num.task_threads,
-                        globals.bit_depth,
-                        globals.remove_alpha,
-                        bar,
-                    ) {
-                        SUCCESS_COUNT.fetch_add(1, Ordering::SeqCst);
-                        FINAL_STATS.fetch_add(r_size, Ordering::SeqCst);
+        for event in rx {
+            match event {
+                ConvEvent::FileList { files } => {
+                    total_files = files.len();
+                    if total_files == 0 {
+                        println!("No image files found.");
+                        return Ok(());
                     }
-
-                    if !self.benchmark {
-                        item.save_avif(None, globals.name_type, globals.keep)
-                            .unwrap();
+                    if !globals.quiet {
+                        println!("Converting {} file(s)...", total_files);
                     }
+                }
+                // CLI path: Started and FileBegin are informational only
+                ConvEvent::Started { .. } => {}
+                ConvEvent::FileBegin { .. } => {}
+                ConvEvent::FileDone {
+                    name,
+                    orig_size,
+                    enc_size,
+                    elapsed,
+                    ssim,
+                    psnr,
+                } => {
+                    success += 1;
+                    total_orig += orig_size;
+                    total_enc += enc_size;
 
-                    trace!(
-                        "Finished encoding: {} | {:?} | {:?}",
-                        item.original_name(),
-                        enc_start.elapsed().bold().cyan(),
-                        start.elapsed().bold().green()
-                    );
+                    if !globals.quiet {
+                        let delta_pct = (enc_size as f64 / orig_size as f64) * 100. - 100.;
+                        let pct_str = if delta_pct < 0. {
+                            format!("{delta_pct:.1}%").green().to_string()
+                        } else {
+                            format!("+{delta_pct:.1}%").red().to_string()
+                        };
 
-                    drop(item);
+                        println!(
+                            "  {name}  {} -> {}  ({pct_str})  {elapsed:.2?}",
+                            ByteSize::b(orig_size).blue().bold(),
+                            ByteSize::b(enc_size).green().bold(),
+                        );
 
-                    ITEMS_PROCESSED.fetch_add(1, Ordering::SeqCst);
-
-                    if globals.quiet {
-                        debug!(
-                            "Items Processed: {}",
-                            ITEMS_PROCESSED.load(Ordering::Relaxed)
+                        #[cfg(feature = "ssim")]
+                        if let (Some(s), Some(p)) = (ssim, psnr) {
+                            let psnr_str = if p < 35.0 {
+                                format!("{p:.2} dB").red().to_string()
+                            } else {
+                                format!("{p:.2} dB").green().to_string()
+                            };
+                            println!("    SSIM: {s:.4}  PSNR: {psnr_str}");
+                        }
+                    }
+                }
+                ConvEvent::FileError { name, error } => {
+                    eprintln!("  {} {}: {}", "x".red(), name, error);
+                }
+                ConvEvent::Complete {
+                    total_orig: t_orig,
+                    total_enc: t_enc,
+                    elapsed,
+                    ..
+                } => {
+                    if !globals.quiet && total_files > 1 {
+                        let delta = (t_enc as f64 / t_orig as f64) * 100. - 100.;
+                        let ratio = 1. / (t_enc as f64 / t_orig.max(1) as f64);
+                        let delta_str = if delta < 0. {
+                            format!("{delta:.2}%").green().to_string()
+                        } else {
+                            format!("+{delta:.2}%").red().to_string()
+                        };
+                        println!(
+                            "\nDone: {}/{} files in {elapsed:.2?}\n\
+                             Original: {}  ->  Encoded: {}  ({delta_str}, ~{ratio:.1}x smaller)",
+                            success,
+                            total_files,
+                            ByteSize::b(t_orig).blue().bold(),
+                            ByteSize::b(t_enc).green().bold(),
                         );
                     }
-                });
+                }
             }
-
-            pool.join();
         }
 
-        let elapsed = start.elapsed();
-
-        con.finish_bar();
-
-        let texts = [
-            *"Original folder size".bold().0,
-            *"New folder size".bold().0,
-        ];
-
-        debug!("Final stats: {}", FINAL_STATS.load(Ordering::Relaxed));
-        debug!("Initial size: {initial_size}");
-
-        let initial_delta = FINAL_STATS.load(Ordering::Relaxed) as f32 / initial_size as f32;
-
-        let delta = (initial_delta * 100.) - 100.;
-
-        debug!("Delta: {delta}");
-
-        let percentage = if delta < 0. {
-            let st1 = format!("{delta:.2}%");
-            format!("{}", st1.green())
-        } else {
-            let st1 = format!("+{delta:.2}%");
-            format!("{}", st1.red())
-        };
-
-        let times = {
-            let ratio = 1. / initial_delta;
-            debug!("Ratio: {ratio}");
-            if ratio > 0. {
-                let st1 = format!("~{ratio:.1}X smaller");
-                format!("{}", st1.green())
-            } else {
-                let st1 = format!("~{ratio:.1}X bigger");
-                format!("{}", st1.red())
-            }
-        };
-
-        con.print_message(format!(
-            "Encoded {} files in {elapsed:.2?}.
-{} {} | {} {} ({} or {})",
-            SUCCESS_COUNT.load(Ordering::SeqCst),
-            texts[0],
-            ByteSize::b(initial_size).blue().bold(),
-            texts[1],
-            ByteSize::b(FINAL_STATS.load(Ordering::SeqCst))
-                .green()
-                .bold(),
-            percentage,
-            times
-        ));
-
-        con.notify_text(&format!(
-            "Encoded {} files in {elapsed:.2?}
-{} → {}",
-            SUCCESS_COUNT.load(Ordering::SeqCst),
-            ByteSize::b(initial_size),
-            ByteSize::b(FINAL_STATS.load(Ordering::SeqCst))
-        ))?;
-
-        Ok(())
-    }
-
-    fn single_file_conv(self, console: ConsoleMsg, globals: &Globals) -> Result<()> {
-        let mut console = console;
-        let mut image = ImageFile::new_from_path(&self.path[0])?;
-        let image_size = image.metadata.size;
-
-        console.print_message(format!(
-            "Encoding single file {} ({})",
-            image.metadata.name.bold(),
-            ByteSize::b(image.metadata.size).bold().blue()
-        ));
-
-        console.set_spinner("Processing...");
-
-        let start = Instant::now();
-
-        let fsz = image.convert_to_avif_stored(
-            globals.quality,
-            globals.speed,
-            sys_threads(globals.threads),
-            globals.bit_depth,
-            globals.remove_alpha,
-            None,
-        )?;
-
-        let ending = start.elapsed();
-
-        let console = console.finish_spinner(&format!(
-            "Encoding finished in {:?} ({})",
-            ending,
-            ByteSize::b(fsz).bold().green()
-        ));
-
-        #[cfg(feature = "ssim")]
-        if self.ssim {
-            let original = &image.bitmap;
-            let encoded = &image.get_avif_bitmap();
-
-            let (ssim_scale, diff_image) =
-                calculate_ssim_and_diff(original, encoded, globals, self.window_size);
-
-            if self.ssim_save {
-                let fdest = if let Some(path) = &self.output_file {
-                    if path.is_dir() {
-                        path.clone()
-                    } else {
-                        // unwrap is safe here, as a file path will always have a parent (even if it's `""`)
-                        path.parent().unwrap().to_path_buf()
-                    }
-                } else {
-                    let u1 = image.metadata.path.canonicalize()?;
-                    u1.parent().unwrap().to_path_buf()
-                };
-
-                let overlaid_file_name =
-                    fdest.join(format!("overlaid_ws_{}.png", self.window_size));
-                let overlaid_image = overlay_images(&original.to_rgba8(), &diff_image, 0.6, 0.4);
-                overlaid_image.save_with_format(overlaid_file_name, ImageFormat::Png)?;
-            }
-
-            let psnr = calculate_psnr(original, encoded);
-
-            println!("SSIM: {ssim_scale:.2?}");
-
-            let psnr_threshold = 35.0;
-
-            let psnr_display = if psnr < psnr_threshold {
-                format!("{}", format!("{psnr:.2} dB").red())
-            } else {
-                format!("{}", format!("{psnr:.2} dB").green())
-            };
-
-            // Display the PSNR value with color coding
-            println!("PSNR: {psnr_display}");
+        if self.notify {
+            let con = crate::console::ConsoleMsg::new(globals.quiet, true);
+            con.notify_text(&format!(
+                "Converted {success}/{total_files}\n{} -> {}",
+                ByteSize::b(total_orig),
+                ByteSize::b(total_enc),
+            ))?;
         }
-
-        if !self.benchmark {
-            image.save_avif(self.output_file, globals.name_type, globals.keep)?;
-        }
-
-        let bmp = image.bitmap.clone();
-
-        drop(image);
-
-        console.notify_image(
-            &format!(
-                "Finished in {:.2?} 
- {} → {}",
-                ending,
-                ByteSize::b(image_size),
-                ByteSize::b(fsz)
-            ),
-            bmp,
-        )?;
 
         Ok(())
     }

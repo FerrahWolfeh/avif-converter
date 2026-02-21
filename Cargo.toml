@@ -1,9 +1,9 @@
 [package]
 name = "avif-converter"
-description = "Simple tool to batch convert multiple images to AVIF"
+description = "AVIF Toolkit — convert, inspect and watch images in the AVIF format"
 authors = ["Ferrah Aiko <ferrahwolfeh@proton.me>"]
 license = "MIT"
-version = "1.13.0"
+version = "2.0.0"
 edition = "2021"
 readme = ""
 
@@ -12,21 +12,21 @@ readme = ""
 [dependencies]
 bytesize = "2.3.1"
 clap = { version = "4.5.60", features = ["derive", "cargo"] }
-color-eyre = { version = "0.6.5", default_features = false }
-env_logger = { version = "0.11.9", default_features = false, features = [
+color-eyre = { version = "0.6.5", default-features = false }
+env_logger = { version = "0.11.9", default-features = false, features = [
     "auto-color",
 ] }
 hex = "0.4.3"
 imgref = "1.12.0"
 indicatif = { version = "0.18.4" }
 log = "0.4.29"
-md5 = { version = "0.8.0", default_features = false }
+md5 = { version = "0.8.0", default-features = false }
 num_cpus = "1.17.0"
 owo-colors = "4.2.3"
 rand = "0.10.0"
 rgb = "0.8.52"
 sha2 = { version = "0.10.9", features = ["asm"] }
-spinoff = "0.8.0"
+spinoff = "0.8.0" # kept for non-tui fallback spinner -- REMOVE
 once_cell = "1.21.3"
 threadpool = "1.8.1"
 image = { version = "0.25.9", default-features = false, features = [
@@ -38,7 +38,7 @@ image = { version = "0.25.9", default-features = false, features = [
     "nasm",
     "avif",
 ] }
-rav1e = { version = "0.8.1", default_features = false, features = [
+rav1e = { version = "0.8.1", default-features = false, features = [
     "threading",
     "asm",
 ] }
@@ -54,6 +54,8 @@ arrayvec = "0.7.6"
 png = "0.18.1"
 kamadak-exif = "0.6.1"
 walkdir = "2.5.0"
+ratatui = { version = "0.29.0", features = ["crossterm"] }
+crossterm = "0.29.0"
 
 [profile.release]
 lto = false

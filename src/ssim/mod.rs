@@ -7,7 +7,6 @@ use image::{DynamicImage, GrayImage, Luma, Rgba, RgbaImage};
 use rayon::iter::IntoParallelIterator;
 use rayon::prelude::*;
 
-use crate::cli::Args as Globals;
 use crate::utils::ssim_bar_style;
 use indicatif::{ParallelProgressIterator, ProgressBar, ProgressFinish};
 
@@ -76,7 +75,7 @@ pub fn calculate_psnr(img1: &DynamicImage, img2: &DynamicImage) -> f64 {
 pub fn calculate_ssim_and_diff(
     img1: &DynamicImage,
     img2: &DynamicImage,
-    globals: &Globals,
+    quiet: bool,
     win_size: u8,
 ) -> (f64, RgbaImage) {
     let img1 = img1.to_luma8();
@@ -99,7 +98,7 @@ pub fn calculate_ssim_and_diff(
 
     bar.enable_steady_tick(Duration::from_millis(100));
 
-    if globals.quiet {
+    if quiet {
         bar.finish_and_clear()
     }
 
@@ -196,6 +195,7 @@ fn apply_colormap(diff_img: &GrayImage) -> RgbaImage {
     colorized_img
 }
 
+#[allow(dead_code)] // used in Inspect tab SSIM overlay (future)
 pub fn overlay_images(img1: &RgbaImage, img2: &RgbaImage, alpha: f32, beta: f32) -> RgbaImage {
     assert_eq!(img1.dimensions(), img2.dimensions());
 
