@@ -1,6 +1,6 @@
 use blake2::{digest::typenum::U16, Blake2b, Digest as B2Digest};
 use clap::ValueEnum;
-use rand::{distr::Alphanumeric, rng, Rng};
+use rand::{distr::Alphanumeric, rng, RngExt};
 use sha2::Sha256;
 
 use crate::image_file::ImageFile;

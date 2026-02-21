@@ -32,7 +32,7 @@ pub struct Avif {
     pub path: Vec<PathBuf>,
 
     /// How deep to search for images in directories
-    #[clap(short = 'd', long, value_name = "LEVEL")]
+    #[clap(long = "depth", long, value_name = "LEVEL")]
     pub depth: Option<usize>,
 
     /// Enable benchmark mode
@@ -115,7 +115,7 @@ impl EncodeFuncs for Avif {
 
         // Use batch_size if specified, otherwise process all at once
         let batch_size = globals.batch_size.unwrap_or(psize);
-        
+
         let job_num = calculate_tread_count(globals.threads, batch_size.min(psize));
 
         let initial_size: u64 = paths.iter().map(|item| item.metadata.size).sum();
@@ -131,7 +131,7 @@ impl EncodeFuncs for Avif {
             for item in chunk {
                 let mut item = item.clone(); // Clone only the metadata, not the image data initially
                 let globals = globals.clone();
-                
+
                 pool.execute(move || {
                     Globals::set_encoder_priority(globals.priority);
                     let enc_start = Instant::now();
