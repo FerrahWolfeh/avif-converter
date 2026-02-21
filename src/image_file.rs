@@ -202,7 +202,7 @@ impl ImageFile {
         Ok(self.encoded_data.len() as u64)
     }
 
-    pub fn save_avif(&self, path: Option<PathBuf>, name: Name, keep: bool) -> Result<()> {
+    pub fn save_avif(&self, path: Option<PathBuf>, name: Name, keep: bool) -> Result<PathBuf> {
         let fname = name.generate_name(self);
         let binding = self.metadata.path.canonicalize()?;
         let fpath = binding.parent().unwrap();
@@ -236,7 +236,7 @@ impl ImageFile {
             }
         }
 
-        Ok(())
+        Ok(target_path)
     }
 
     pub fn original_name(&self) -> String {

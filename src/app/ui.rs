@@ -1,7 +1,7 @@
-//! Top-level draw function for the ratatui terminal UI.
+//! Top-level draw function.
 
 use ratatui::{
-    layout::{Constraint, Direction, Layout},
+    layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Tabs},
@@ -10,18 +10,15 @@ use ratatui::{
 
 use crate::app::tabs::convert::draw_convert;
 use crate::app::tabs::inspect::draw_inspect;
+use crate::app::tabs::settings::draw_settings_popup;
 use crate::app::{App, Tab};
 
 pub fn draw(f: &mut Frame, app: &App) {
     let size = f.area();
 
-    // Outer layout: tab bar at top, content below.
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3), // tab bar
-            Constraint::Min(0),    // content area
-        ])
+        .constraints([Constraint::Length(3), Constraint::Min(0)])
         .split(size);
 
     draw_tab_bar(f, chunks[0], app);
@@ -30,9 +27,14 @@ pub fn draw(f: &mut Frame, app: &App) {
         Tab::Convert => draw_convert(f, chunks[1], app),
         Tab::Inspect => draw_inspect(f, chunks[1]),
     }
+
+    // Draw settings popup on top of everything when open.
+    if app.settings_open {
+        draw_settings_popup(f, size, app);
+    }
 }
 
-fn draw_tab_bar(f: &mut Frame, area: ratatui::layout::Rect, app: &App) {
+fn draw_tab_bar(f: &mut Frame, area: Rect, app: &App) {
     let titles: Vec<Line> = Tab::ALL
         .iter()
         .map(|t| {
@@ -55,6 +57,12 @@ fn draw_tab_bar(f: &mut Frame, area: ratatui::layout::Rect, app: &App) {
 
     let selected = Tab::ALL.iter().position(|t| *t == app.tab).unwrap_or(0);
 
+    let hint = if app.tab == Tab::Convert {
+        " r=start  s=settings  x=stop  c=clear  q=quit "
+    } else {
+        " Tab=switch  q=quit "
+    };
+
     let tabs = Tabs::new(titles)
         .block(
             Block::default()
@@ -64,15 +72,15 @@ fn draw_tab_bar(f: &mut Frame, area: ratatui::layout::Rect, app: &App) {
                         .fg(Color::Cyan)
                         .add_modifier(Modifier::BOLD),
                 ))
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::DarkGray))
                 .title_bottom(Line::from(Span::styled(
-                    " q=quit  Tab=next tab ",
+                    hint,
                     Style::default().fg(Color::DarkGray),
-                ))),
+                )))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::DarkGray)),
         )
         .select(selected)
-        .highlight_style(Style::default()); // styling handled per-title above
+        .highlight_style(Style::default());
 
     f.render_widget(tabs, area);
 }

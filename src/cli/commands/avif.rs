@@ -69,6 +69,7 @@ impl super::RunCmd for Avif {
             depth: self.depth,
             priority: globals.priority,
             quiet: globals.quiet,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(feature = "ssim")]
             ssim: self.ssim,
             #[cfg(feature = "ssim")]
@@ -107,6 +108,7 @@ impl super::RunCmd for Avif {
                 ConvEvent::FileBegin { .. } => {}
                 ConvEvent::FileDone {
                     name,
+                    output_name,
                     orig_size,
                     enc_size,
                     elapsed,
@@ -130,6 +132,9 @@ impl super::RunCmd for Avif {
                             ByteSize::b(orig_size).blue().bold(),
                             ByteSize::b(enc_size).green().bold(),
                         );
+                        if !output_name.is_empty() {
+                            println!("    -> {}", output_name.cyan());
+                        }
 
                         #[cfg(feature = "ssim")]
                         if let (Some(s), Some(p)) = (ssim, psnr) {

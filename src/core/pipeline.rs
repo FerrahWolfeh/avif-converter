@@ -24,12 +24,12 @@ pub enum ConvEvent {
     /// Emitted when a single file finishes encoding successfully.
     FileDone {
         name: String,
+        /// The filename of the created AVIF (empty in benchmark mode).
+        output_name: String,
         orig_size: u64,
         enc_size: u64,
         elapsed: Duration,
-        /// SSIM score, populated when the ssim feature is enabled and requested.
         ssim: Option<f64>,
-        /// PSNR value in dB, populated together with ssim.
         psnr: Option<f64>,
     },
     /// Emitted when a single file fails.
@@ -50,23 +50,21 @@ pub struct EncodeOpts {
     pub quality: u8,
     pub speed: u8,
     pub bit_depth: u8,
-    /// 0 = auto-detect CPU count.
     pub threads: usize,
     pub name_type: Name,
     pub keep: bool,
     pub remove_alpha: bool,
     pub benchmark: bool,
     pub output_file: Option<PathBuf>,
-    /// Max depth when walking directories, None = unlimited.
     pub depth: Option<usize>,
-    /// Thread priority level (passed through to set_encoder_priority).
     pub priority: crate::cli::ThreadNice,
-    /// Quiet: suppresses progress bars inside ssim.
     pub quiet: bool,
+    /// Cancellation flag: set to true to stop submitting new files.
+    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(feature = "ssim")]
     pub ssim: bool,
     #[cfg(feature = "ssim")]
-    #[allow(dead_code)] // will be used by ssim_save in Inspect tab later
+    #[allow(dead_code)]
     pub ssim_save: bool,
     #[cfg(feature = "ssim")]
     pub window_size: u8,
@@ -77,9 +75,6 @@ pub struct EncodeOpts {
 /// This blocks until all worker threads finish; events are delivered asynchronously
 /// as files complete rather than all at the end.
 pub fn run_pipeline(paths: &[PathBuf], opts: EncodeOpts, tx: Sender<ConvEvent>) -> Result<()> {
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-    use std::sync::Arc;
-
     let mut files = parse_files(paths, opts.depth);
 
     if files.is_empty() {
@@ -108,23 +103,21 @@ pub fn run_pipeline(paths: &[PathBuf], opts: EncodeOpts, tx: Sender<ConvEvent>) 
 
     let job_num = calculate_tread_count(opts.threads, total);
     let pool = ThreadPool::with_name("Encoder Thread".to_string(), job_num.spawn_threads);
-
     let start = Instant::now();
-    let total_orig = Arc::new(AtomicU64::new(0));
-    let total_enc = Arc::new(AtomicU64::new(0));
-    let success_count = Arc::new(AtomicUsize::new(0));
 
     for item in files {
         let tx = tx.clone();
         let opts = opts.clone();
-        let total_orig = Arc::clone(&total_orig);
-        let total_enc = Arc::clone(&total_enc);
-        let success_count = Arc::clone(&success_count);
         let file_threads = if total == 1 {
             sys_threads(opts.threads)
         } else {
             job_num.task_threads
         };
+
+        // Stop submitting new files if cancellation was requested.
+        if opts.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
 
         pool.execute(move || {
             crate::cli::Args::set_encoder_priority_internal(opts.priority);
@@ -173,29 +166,40 @@ pub fn run_pipeline(paths: &[PathBuf], opts: EncodeOpts, tx: Sender<ConvEvent>) 
                     let (ssim_val, psnr_val): (Option<f64>, Option<f64>) = (None, None);
 
                     if !opts.benchmark {
-                        if let Err(e) =
-                            item.save_avif(opts.output_file.clone(), opts.name_type, opts.keep)
-                        {
-                            let _ = tx.send(ConvEvent::FileError {
-                                name,
-                                error: e.to_string(),
-                            });
-                            return;
+                        match item.save_avif(opts.output_file.clone(), opts.name_type, opts.keep) {
+                            Err(e) => {
+                                let _ = tx.send(ConvEvent::FileError {
+                                    name,
+                                    error: e.to_string(),
+                                });
+                            }
+                            Ok(out_path) => {
+                                let output_name = out_path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
+                                let _ = tx.send(ConvEvent::FileDone {
+                                    name,
+                                    output_name,
+                                    orig_size,
+                                    enc_size,
+                                    elapsed: enc_start.elapsed(),
+                                    ssim: ssim_val,
+                                    psnr: psnr_val,
+                                });
+                            }
                         }
+                    } else {
+                        let _ = tx.send(ConvEvent::FileDone {
+                            name,
+                            output_name: String::new(),
+                            orig_size,
+                            enc_size,
+                            elapsed: enc_start.elapsed(),
+                            ssim: ssim_val,
+                            psnr: psnr_val,
+                        });
                     }
-
-                    total_orig.fetch_add(orig_size, Ordering::SeqCst);
-                    total_enc.fetch_add(enc_size, Ordering::SeqCst);
-                    success_count.fetch_add(1, Ordering::SeqCst);
-
-                    let _ = tx.send(ConvEvent::FileDone {
-                        name,
-                        orig_size,
-                        enc_size,
-                        elapsed: enc_start.elapsed(),
-                        ssim: ssim_val,
-                        psnr: psnr_val,
-                    });
                 }
             }
         });
@@ -204,9 +208,9 @@ pub fn run_pipeline(paths: &[PathBuf], opts: EncodeOpts, tx: Sender<ConvEvent>) 
     pool.join();
 
     let _ = tx.send(ConvEvent::Complete {
-        successful: success_count.load(std::sync::atomic::Ordering::SeqCst),
-        total_orig: total_orig.load(std::sync::atomic::Ordering::SeqCst),
-        total_enc: total_enc.load(std::sync::atomic::Ordering::SeqCst),
+        successful: 0,
+        total_orig: 0,
+        total_enc: 0,
         elapsed: start.elapsed(),
     });
 

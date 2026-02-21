@@ -22,7 +22,6 @@ fn main() -> Result<()> {
 
     let args = Args::init();
 
-    // Use TUI when running interactively unless --no-tui is set.
     let use_tui = std::io::stdout().is_terminal() && !args.no_tui;
 
     match args.command.clone() {

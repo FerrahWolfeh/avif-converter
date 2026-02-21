@@ -9,11 +9,10 @@ use ratatui::{
     Frame,
 };
 
-use crate::app::{App, RowState};
+use crate::app::{App, JobStatus, RowState};
 
 // ─── Spinner ────────────────────────────────────────────────────────────────
 
-/// Braille spinner — each tick advances one step.
 const SPINNER: &[char] = &['⣾', '⣽', '⣻', '⢿', '⡿', '⣟', '⣯', '⣷'];
 
 fn spinner_char(tick: u64) -> char {
@@ -34,13 +33,11 @@ fn delta_color(orig: u64, enc: u64) -> (String, Color) {
     }
 }
 
-/// A compact mini-bar showing % reduction (0-100%) as filled braille blocks.
 fn size_bar(orig: u64, enc: u64, width: usize) -> String {
     if orig == 0 || width == 0 {
         return " ".repeat(width);
     }
-    let pct = 1.0 - (enc as f64 / orig as f64);
-    let pct = pct.clamp(0.0, 1.0);
+    let pct = (1.0 - (enc as f64 / orig as f64)).clamp(0.0, 1.0);
     let filled = (pct * width as f64).round() as usize;
     let empty = width.saturating_sub(filled);
     format!("{}{}", "█".repeat(filled), "░".repeat(empty))
@@ -51,10 +48,7 @@ fn size_bar(orig: u64, enc: u64, width: usize) -> String {
 pub fn draw_convert(f: &mut Frame, area: Rect, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(3),    // file table
-            Constraint::Length(3), // totals bar
-        ])
+        .constraints([Constraint::Min(3), Constraint::Length(3)])
         .split(area);
 
     draw_file_table(f, chunks[0], app);
@@ -86,111 +80,160 @@ fn draw_file_table(f: &mut Frame, area: Rect, app: &App) {
     let rows: Vec<Row> = app
         .rows
         .iter()
-        .map(|row| match &row.state {
-            RowState::Queued => {
-                let name = truncate(&row.name, name_w);
-                let orig_str = if row.orig_size > 0 {
-                    ByteSize::b(row.orig_size).to_string()
-                } else {
-                    "—".to_string()
-                };
-                Row::new(vec![
-                    Cell::from(name).style(Style::default().fg(Color::DarkGray)),
-                    Cell::from(orig_str).style(Style::default().fg(Color::DarkGray)),
-                    Cell::from("—").style(Style::default().fg(Color::DarkGray)),
-                    Cell::from("░░░░░░░░░░░░").style(Style::default().fg(Color::DarkGray)),
-                    Cell::from("—  ").style(Style::default().fg(Color::DarkGray)),
-                    Cell::from("—").style(Style::default().fg(Color::DarkGray)),
-                    Cell::from(Span::styled("queued", Style::default().fg(Color::DarkGray))),
-                ])
-            }
+        .enumerate()
+        .map(|(i, row)| {
+            let is_cursor = i == app.cursor;
+            let is_skipped = row.skipped;
 
-            RowState::Encoding { since } => {
-                let elapsed = since.elapsed();
-                let spin = spinner_char(app.tick);
-                let name = truncate(&row.name, name_w);
-                let orig_str = if row.orig_size > 0 {
-                    ByteSize::b(row.orig_size).to_string()
-                } else {
-                    "—".to_string()
-                };
-                // Animate the reduction bar with a "scanning" effect.
-                let scan_pos = (app.tick as usize / 2) % 13;
-                let bar: String = (0..12)
-                    .map(|i| if i == scan_pos % 12 { '▓' } else { '░' })
-                    .collect();
+            let cursor_bg = Color::Rgb(35, 35, 55); // subtle highlight for cursor row
 
-                Row::new(vec![
-                    Cell::from(name).style(
+            match &row.state {
+                RowState::Queued => {
+                    let name_text = truncate(&row.name, name_w);
+                    let orig_str = if row.orig_size > 0 {
+                        ByteSize::b(row.orig_size).to_string()
+                    } else {
+                        "—".to_string()
+                    };
+
+                    let (name_cell, status_cell) = if is_skipped {
+                        // Show skipped rows in red with a [skip] badge.
+                        (
+                            Cell::from(format!("✗ {}", name_text))
+                                .style(Style::default().fg(Color::Red)),
+                            Cell::from(Span::styled(
+                                "[skip] Space=unskip",
+                                Style::default().fg(Color::Red),
+                            )),
+                        )
+                    } else {
+                        (
+                            Cell::from(name_text.clone())
+                                .style(Style::default().fg(Color::DarkGray)),
+                            Cell::from(Span::styled(
+                                if is_cursor {
+                                    "queued  Space=skip"
+                                } else {
+                                    "queued"
+                                },
+                                Style::default().fg(Color::DarkGray),
+                            )),
+                        )
+                    };
+
+                    let row_style = if is_cursor {
+                        Style::default().bg(cursor_bg)
+                    } else {
                         Style::default()
-                            .fg(Color::White)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Cell::from(orig_str).style(Style::default().fg(Color::Blue)),
-                    Cell::from("—"),
-                    Cell::from(bar).style(Style::default().fg(Color::Yellow)),
-                    Cell::from("—  "),
-                    Cell::from(format!("{:.1}s", elapsed.as_secs_f32()))
-                        .style(Style::default().fg(Color::DarkGray)),
-                    Cell::from(Span::styled(
-                        format!("{spin} encoding"),
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
-                    )),
-                ])
-            }
+                    };
 
-            RowState::Done {
-                orig,
-                enc,
-                elapsed,
-                ssim,
-                psnr,
-            } => {
-                let name = truncate(&row.name, name_w);
-                let (delta_str, delta_col) = delta_color(*orig, *enc);
-                let bar = size_bar(*orig, *enc, 12);
-                let bar_col = if *enc < *orig {
-                    Color::Green
-                } else {
-                    Color::Red
-                };
+                    Row::new(vec![
+                        name_cell,
+                        Cell::from(orig_str).style(Style::default().fg(Color::DarkGray)),
+                        Cell::from("—").style(Style::default().fg(Color::DarkGray)),
+                        Cell::from("░░░░░░░░░░░░").style(Style::default().fg(if is_skipped {
+                            Color::Red
+                        } else {
+                            Color::DarkGray
+                        })),
+                        Cell::from("—  ").style(Style::default().fg(Color::DarkGray)),
+                        Cell::from("—").style(Style::default().fg(Color::DarkGray)),
+                        status_cell,
+                    ])
+                    .style(row_style)
+                }
 
-                let status_text = match (ssim, psnr) {
-                    (Some(s), Some(p)) => format!("✓  {s:.3} / {p:.1}dB"),
-                    _ => "✓".to_string(),
-                };
+                RowState::Encoding { since } => {
+                    let elapsed = since.elapsed();
+                    let spin = spinner_char(app.tick);
+                    let name = truncate(&row.name, name_w);
+                    let orig_str = if row.orig_size > 0 {
+                        ByteSize::b(row.orig_size).to_string()
+                    } else {
+                        "—".to_string()
+                    };
+                    let scan_pos = (app.tick as usize / 2) % 13;
+                    let bar: String = (0..12)
+                        .map(|i| if i == scan_pos % 12 { '▓' } else { '░' })
+                        .collect();
 
-                Row::new(vec![
-                    Cell::from(name).style(Style::default().fg(Color::White)),
-                    Cell::from(ByteSize::b(*orig).to_string())
-                        .style(Style::default().fg(Color::Blue)),
-                    Cell::from(ByteSize::b(*enc).to_string())
-                        .style(Style::default().fg(Color::Green)),
-                    Cell::from(bar).style(Style::default().fg(bar_col)),
-                    Cell::from(delta_str)
-                        .style(Style::default().fg(delta_col).add_modifier(Modifier::BOLD)),
-                    Cell::from(format!("{:.2?}", elapsed))
-                        .style(Style::default().fg(Color::DarkGray)),
-                    Cell::from(Span::styled(status_text, Style::default().fg(Color::Green))),
-                ])
-            }
+                    Row::new(vec![
+                        Cell::from(name).style(
+                            Style::default()
+                                .fg(Color::White)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Cell::from(orig_str).style(Style::default().fg(Color::Blue)),
+                        Cell::from("—"),
+                        Cell::from(bar).style(Style::default().fg(Color::Yellow)),
+                        Cell::from("—  "),
+                        Cell::from(format!("{:.1}s", elapsed.as_secs_f32()))
+                            .style(Style::default().fg(Color::DarkGray)),
+                        Cell::from(Span::styled(
+                            format!("{spin} encoding"),
+                            Style::default()
+                                .fg(Color::Yellow)
+                                .add_modifier(Modifier::BOLD),
+                        )),
+                    ])
+                }
 
-            RowState::Error(msg) => {
-                let name = truncate(&row.name, name_w);
-                Row::new(vec![
-                    Cell::from(name).style(Style::default().fg(Color::Red)),
-                    Cell::from("—"),
-                    Cell::from("—"),
-                    Cell::from("████████████").style(Style::default().fg(Color::Red)),
-                    Cell::from("—  "),
-                    Cell::from("—"),
-                    Cell::from(Span::styled(
-                        format!("✗ {}", truncate(msg, 28)),
-                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                    )),
-                ])
+                RowState::Done {
+                    orig,
+                    enc,
+                    elapsed,
+                    ssim,
+                    psnr,
+                    output_name,
+                } => {
+                    let name = truncate(&row.name, name_w);
+                    let (delta_str, delta_col) = delta_color(*orig, *enc);
+                    let bar = size_bar(*orig, *enc, 12);
+                    let bar_col = if *enc < *orig {
+                        Color::Green
+                    } else {
+                        Color::Red
+                    };
+
+                    let status_text = if !output_name.is_empty() {
+                        match (ssim, psnr) {
+                            (Some(s), Some(p)) => format!("✓ {output_name}  {s:.3}/{p:.1}dB"),
+                            _ => format!("✓ {output_name}"),
+                        }
+                    } else {
+                        "✓".to_string()
+                    };
+
+                    Row::new(vec![
+                        Cell::from(name).style(Style::default().fg(Color::White)),
+                        Cell::from(ByteSize::b(*orig).to_string())
+                            .style(Style::default().fg(Color::Blue)),
+                        Cell::from(ByteSize::b(*enc).to_string())
+                            .style(Style::default().fg(Color::Green)),
+                        Cell::from(bar).style(Style::default().fg(bar_col)),
+                        Cell::from(delta_str)
+                            .style(Style::default().fg(delta_col).add_modifier(Modifier::BOLD)),
+                        Cell::from(format!("{:.2?}", elapsed))
+                            .style(Style::default().fg(Color::DarkGray)),
+                        Cell::from(Span::styled(status_text, Style::default().fg(Color::Green))),
+                    ])
+                }
+
+                RowState::Error(msg) => {
+                    let name = truncate(&row.name, name_w);
+                    Row::new(vec![
+                        Cell::from(name).style(Style::default().fg(Color::Red)),
+                        Cell::from("—"),
+                        Cell::from("—"),
+                        Cell::from("████████████").style(Style::default().fg(Color::Red)),
+                        Cell::from("—  "),
+                        Cell::from("—"),
+                        Cell::from(Span::styled(
+                            format!("✗ {}", truncate(msg, 28)),
+                            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                        )),
+                    ])
+                }
             }
         })
         .collect();
@@ -202,7 +245,7 @@ fn draw_file_table(f: &mut Frame, area: Rect, app: &App) {
         Constraint::Length(14),
         Constraint::Length(7),
         Constraint::Length(8),
-        Constraint::Min(12),
+        Constraint::Min(22),
     ];
 
     let table = Table::new(rows, widths)
@@ -215,13 +258,34 @@ fn draw_file_table(f: &mut Frame, area: Rect, app: &App) {
                         .fg(Color::White)
                         .add_modifier(Modifier::BOLD),
                 ))
+                .title_bottom(Line::from(Span::styled(
+                    " ↑↓/jk=navigate  Space=skip  r=start  s=settings  x=stop  c=clear ",
+                    Style::default().fg(Color::DarkGray),
+                )))
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::DarkGray)),
         )
         .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED))
         .column_spacing(1);
 
-    f.render_stateful_widget(table, area, &mut TableState::default());
+    // Use TableState::with_selected so ratatui auto-scrolls to keep cursor visible.
+    let skipped_count = app.rows.iter().filter(|r| r.skipped).count();
+    let title_extra = if skipped_count > 0 {
+        format!(" ({skipped_count} skipped)")
+    } else {
+        String::new()
+    };
+    let _ = title_extra; // rendered in the block title above; kept for future use
+
+    f.render_stateful_widget(
+        table,
+        area,
+        &mut TableState::default().with_selected(if app.rows.is_empty() {
+            None
+        } else {
+            Some(app.cursor)
+        }),
+    );
 }
 
 // ─── Totals bar ─────────────────────────────────────────────────────────────
@@ -230,8 +294,8 @@ fn draw_totals(f: &mut Frame, area: Rect, app: &App) {
     let done = app.done_count;
     let total = app.total_files;
     let errors = app.error_count;
+    let skipped = app.rows.iter().filter(|r| r.skipped).count();
 
-    // Overall progress fraction for a mini progress bar.
     let frac = if total > 0 {
         done as f64 / total as f64
     } else {
@@ -239,7 +303,7 @@ fn draw_totals(f: &mut Frame, area: Rect, app: &App) {
     };
     let bar_w = 10usize;
     let filled = (frac * bar_w as f64).round() as usize;
-    let progress_bar: String = format!(
+    let progress_bar = format!(
         "[{}{}]",
         "█".repeat(filled),
         "░".repeat(bar_w.saturating_sub(filled))
@@ -259,12 +323,30 @@ fn draw_totals(f: &mut Frame, area: Rect, app: &App) {
         String::new()
     };
 
-    let elapsed_str = if let Some(d) = app.run_elapsed {
-        format!("  Done in {d:.2?}")
-    } else if done > 0 {
-        "  In progress".to_string()
-    } else {
-        "  Starting...".to_string()
+    let elapsed_str = match app.job_status {
+        JobStatus::Idle => {
+            if app.rows.is_empty() {
+                "  No files found".to_string()
+            } else {
+                format!(
+                    "  {} file(s) ready{}",
+                    app.rows.len() - skipped,
+                    if skipped > 0 {
+                        format!("  ({skipped} skipped)")
+                    } else {
+                        String::new()
+                    }
+                )
+            }
+        }
+        JobStatus::Running => "  Encoding…".to_string(),
+        JobStatus::Done => {
+            if let Some(d) = app.run_elapsed {
+                format!("  Done in {d:.2?}")
+            } else {
+                "  Done".to_string()
+            }
+        }
     };
 
     let err_str = if errors > 0 {
@@ -286,7 +368,7 @@ fn draw_totals(f: &mut Frame, area: Rect, app: &App) {
         Span::styled(progress_bar, Style::default().fg(Color::Cyan)),
         Span::styled("  Files: ", Style::default().fg(Color::DarkGray)),
         Span::styled(
-            format!("{done}/{total}"),
+            format!("{done}/{}", total.saturating_sub(skipped)),
             Style::default()
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
@@ -308,11 +390,14 @@ fn draw_totals(f: &mut Frame, area: Rect, app: &App) {
         Color::DarkGray
     };
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(border_col));
-
-    f.render_widget(Paragraph::new(line).block(block), area);
+    f.render_widget(
+        Paragraph::new(line).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(border_col)),
+        ),
+        area,
+    );
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
