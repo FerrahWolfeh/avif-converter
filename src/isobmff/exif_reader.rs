@@ -38,6 +38,5 @@ pub const PRIORITY_TAGS: &[Tag] = &[
     Tag::Copyright,
     Tag::ExposureTime,
     Tag::FNumber,
-    Tag::ISOSpeedRatings,
     Tag::FocalLength,
 ];

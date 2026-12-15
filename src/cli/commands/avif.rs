@@ -109,6 +109,7 @@ impl super::RunCmd for Avif {
                 ConvEvent::FileDone {
                     name,
                     output_name,
+                    output_path: _,
                     orig_size,
                     enc_size,
                     elapsed,

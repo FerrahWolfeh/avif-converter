@@ -185,6 +185,7 @@ fn draw_file_table(f: &mut Frame, area: Rect, app: &App) {
                     ssim,
                     psnr,
                     output_name,
+                    output_path: _,
                 } => {
                     let name = truncate(&row.name, name_w);
                     let (delta_str, delta_col) = delta_color(*orig, *enc);

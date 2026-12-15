@@ -10,6 +10,7 @@ mod core;
 mod encoders;
 mod exif;
 mod image_file;
+mod isobmff;
 mod name_fun;
 mod utils;
 

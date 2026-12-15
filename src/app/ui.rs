@@ -25,7 +25,7 @@ pub fn draw(f: &mut Frame, app: &App) {
 
     match app.tab {
         Tab::Convert => draw_convert(f, chunks[1], app),
-        Tab::Inspect => draw_inspect(f, chunks[1]),
+        Tab::Inspect => draw_inspect(f, chunks[1], app),
     }
 
     // Draw settings popup on top of everything when open.

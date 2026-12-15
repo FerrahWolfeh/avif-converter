@@ -1,4 +1,4 @@
 mod alpha;
 pub mod encode;
 mod error;
-mod format;
+pub mod format;

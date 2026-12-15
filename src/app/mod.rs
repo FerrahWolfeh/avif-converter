@@ -124,6 +124,8 @@ pub enum RowState {
         ssim: Option<f64>,
         psnr: Option<f64>,
         output_name: String,
+        /// Full path to the encoded AVIF file, used by the Inspect tab.
+        output_path: std::path::PathBuf,
     },
     Error(String),
 }
@@ -166,6 +168,114 @@ impl ConvertSettings {
     }
 }
 
+// ─── Inspect state ───────────────────────────────────────────────────────────
+
+/// One visible row in the flattened box tree.
+#[derive(Debug, Clone)]
+pub struct FlatNode {
+    pub offset: usize,
+    pub depth: usize,
+    pub fourcc: [u8; 4],
+    pub size: usize,
+    pub has_children: bool,
+    pub is_expanded: bool,
+    pub detail: crate::isobmff::BoxDetail,
+}
+
+pub struct InspectState {
+    pub file_path: Option<std::path::PathBuf>,
+    pub parsed: Option<crate::isobmff::ParsedAvif>,
+    pub error: Option<String>,
+    pub flat: Vec<FlatNode>,
+    pub cursor: usize,
+    expanded: std::collections::HashSet<usize>,
+}
+
+impl InspectState {
+    fn new() -> Self {
+        InspectState {
+            file_path: None,
+            parsed: None,
+            error: None,
+            flat: Vec::new(),
+            cursor: 0,
+            expanded: std::collections::HashSet::new(),
+        }
+    }
+
+    pub fn load(&mut self, path: std::path::PathBuf) {
+        self.file_path = Some(path.clone());
+        self.cursor = 0;
+        match crate::isobmff::parse_file(&path) {
+            Ok(parsed) => {
+                // Pre-expand top-level boxes for a useful default view.
+                self.expanded.clear();
+                for n in &parsed.root_boxes {
+                    // expand meta and its direct children by default
+                    if &n.fourcc == b"meta" {
+                        self.expanded.insert(n.offset);
+                        for c in &n.children {
+                            if matches!(&c.fourcc, b"iprp" | b"iinf") {
+                                self.expanded.insert(c.offset);
+                            }
+                        }
+                    }
+                }
+                self.flat = Self::build_flat(&parsed.root_boxes, &self.expanded, 0);
+                self.parsed = Some(parsed);
+                self.error = None;
+            }
+            Err(e) => {
+                self.error = Some(e);
+                self.parsed = None;
+                self.flat = Vec::new();
+            }
+        }
+    }
+
+    pub fn toggle_expand(&mut self) {
+        if let Some(node) = self.flat.get(self.cursor) {
+            if !node.has_children {
+                return;
+            }
+            let off = node.offset;
+            if self.expanded.contains(&off) {
+                self.expanded.remove(&off);
+            } else {
+                self.expanded.insert(off);
+            }
+            if let Some(parsed) = &self.parsed {
+                self.flat = Self::build_flat(&parsed.root_boxes, &self.expanded, 0);
+            }
+            self.cursor = self.cursor.min(self.flat.len().saturating_sub(1));
+        }
+    }
+
+    fn build_flat(
+        nodes: &[crate::isobmff::BoxNode],
+        expanded: &std::collections::HashSet<usize>,
+        depth: usize,
+    ) -> Vec<FlatNode> {
+        let mut out = Vec::new();
+        for n in nodes {
+            let is_expanded = expanded.contains(&n.offset);
+            out.push(FlatNode {
+                offset: n.offset,
+                depth,
+                fourcc: n.fourcc,
+                size: n.size,
+                has_children: !n.children.is_empty(),
+                is_expanded,
+                detail: n.detail.clone(),
+            });
+            if is_expanded {
+                out.extend(Self::build_flat(&n.children, expanded, depth + 1));
+            }
+        }
+        out
+    }
+}
+
 // ─── App ────────────────────────────────────────────────────────────────────
 
 pub struct App {
@@ -189,6 +299,7 @@ pub struct App {
     pub run_elapsed: Option<Duration>,
     pub pipeline_done: bool,
 
+    pub inspect: InspectState,
     pub tick: u64,
     rx: Option<Receiver<ConvEvent>>,
 }
@@ -211,6 +322,7 @@ impl App {
             total_enc: 0,
             run_elapsed: None,
             pipeline_done: false,
+            inspect: InspectState::new(),
             tick: 0,
             rx: None,
         }
@@ -345,6 +457,7 @@ impl App {
                 ConvEvent::FileDone {
                     name,
                     output_name,
+                    output_path,
                     orig_size,
                     enc_size,
                     elapsed,
@@ -362,6 +475,7 @@ impl App {
                         ssim,
                         psnr,
                         output_name,
+                        output_path,
                     };
                     if let Some(row) = self.rows.iter_mut().find(|r| r.name == name) {
                         row.state = new_state;
@@ -528,30 +642,56 @@ fn handle_key(app: &mut App, avif_cmd: &Avif, code: KeyCode) {
     match code {
         // Tab / Shift-Tab: cycle through main tabs.
         KeyCode::Tab | KeyCode::BackTab => {
-            app.tab = if code == KeyCode::Tab {
+            let next_tab = if code == KeyCode::Tab {
                 app.tab.next()
             } else {
                 app.tab.prev()
             };
+            app.tab = next_tab;
+            // When switching to Inspect, load the file under the Convert cursor.
+            if next_tab == Tab::Inspect {
+                if let Some(row) = app.rows.get(app.cursor) {
+                    let path = match &row.state {
+                        RowState::Done { output_path, .. }
+                            if !output_path.as_os_str().is_empty() =>
+                        {
+                            output_path.clone()
+                        }
+                        _ => row.path.clone(),
+                    };
+                    app.inspect.load(path);
+                }
+            }
         }
-        // `s` or `?`: open settings popup.
+        // `s` or `?`: open settings popup (Convert only).
         KeyCode::Char('s') | KeyCode::Char('?') if app.tab == Tab::Convert => {
-            // Only allow opening settings when not running (prevent mid-run changes).
             if app.job_status != JobStatus::Running {
                 app.settings_open = true;
             }
         }
-        // File list navigation.
+
+        // ── Inspect tab navigation ──────────────────────────────────────────
+        KeyCode::Down | KeyCode::Char('j') if app.tab == Tab::Inspect => {
+            app.inspect.cursor =
+                (app.inspect.cursor + 1).min(app.inspect.flat.len().saturating_sub(1));
+        }
+        KeyCode::Up | KeyCode::Char('k') if app.tab == Tab::Inspect => {
+            app.inspect.cursor = app.inspect.cursor.saturating_sub(1);
+        }
+        KeyCode::Enter | KeyCode::Char(' ') if app.tab == Tab::Inspect => {
+            app.inspect.toggle_expand();
+        }
+
+        // ── Convert tab navigation ──────────────────────────────────────────
         KeyCode::Down | KeyCode::Char('j') => {
             app.cursor = (app.cursor + 1).min(app.rows.len().saturating_sub(1));
         }
         KeyCode::Up | KeyCode::Char('k') => {
             app.cursor = app.cursor.saturating_sub(1);
         }
-        // Space: toggle skip flag on the row under the cursor (only when idle/done).
+        // Space: toggle skip flag (only when idle/done).
         KeyCode::Char(' ') if app.job_status != JobStatus::Running => {
             if let Some(row) = app.rows.get_mut(app.cursor) {
-                // Can't skip rows that already finished.
                 if matches!(row.state, RowState::Queued) {
                     row.skipped = !row.skipped;
                 }

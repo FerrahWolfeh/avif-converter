@@ -24,8 +24,10 @@ pub enum ConvEvent {
     /// Emitted when a single file finishes encoding successfully.
     FileDone {
         name: String,
-        /// The filename of the created AVIF (empty in benchmark mode).
+        /// The filename (basename) of the created AVIF.
         output_name: String,
+        /// Full path to the created AVIF (empty PathBuf in benchmark mode).
+        output_path: std::path::PathBuf,
         orig_size: u64,
         enc_size: u64,
         elapsed: Duration,
@@ -181,6 +183,7 @@ pub fn run_pipeline(paths: &[PathBuf], opts: EncodeOpts, tx: Sender<ConvEvent>) 
                                 let _ = tx.send(ConvEvent::FileDone {
                                     name,
                                     output_name,
+                                    output_path: out_path,
                                     orig_size,
                                     enc_size,
                                     elapsed: enc_start.elapsed(),
@@ -193,6 +196,7 @@ pub fn run_pipeline(paths: &[PathBuf], opts: EncodeOpts, tx: Sender<ConvEvent>) 
                         let _ = tx.send(ConvEvent::FileDone {
                             name,
                             output_name: String::new(),
+                            output_path: std::path::PathBuf::new(),
                             orig_size,
                             enc_size,
                             elapsed: enc_start.elapsed(),
