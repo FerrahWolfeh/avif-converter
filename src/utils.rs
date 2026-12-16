@@ -1,9 +1,5 @@
-#[cfg(feature = "ssim")]
-use std::fmt::Write;
 use std::path::PathBuf;
 
-#[cfg(feature = "ssim")]
-use indicatif::{ProgressState, ProgressStyle};
 use walkdir::WalkDir;
 
 use crate::image_file::ImageFile;
@@ -34,28 +30,6 @@ pub fn parse_files(paths: &[PathBuf], depth: Option<usize>) -> Vec<ImageFile> {
         .collect();
     files.sort_by(|a, b| a.metadata.path.cmp(&b.metadata.path));
     files
-}
-
-#[cfg(feature = "ssim")]
-pub fn ssim_bar_style() -> ProgressStyle {
-    ProgressStyle::default_bar()
-    .template("{spinner:.red.bold} {elapsed_precise:.bold} [{wide_bar:.blue.bold}] {percent:.bold} {pos:.bold} | {win_sec:.bold} (eta. {eta}")
-    .unwrap()
-    .with_key("pos", |state: &ProgressState, w: &mut dyn Write| {
-        write!(w, "{}/{}", state.pos(), state.len().unwrap()).unwrap();
-    })
-    .with_key("percent", |state: &ProgressState, w: &mut dyn Write| {
-        write!(w, "{:>3.0}%", state.fraction() * 100_f32).unwrap();
-    })
-    .with_key(
-        "win_sec",
-        |state: &ProgressState, w: &mut dyn Write| match state.per_sec() {
-            files_sec if files_sec.abs() < f64::EPSILON => write!(w, "0 windows/s").unwrap(),
-              files_sec if files_sec < 1.0 => write!(w, "{:.2} s/window", 1.0 / files_sec).unwrap(),
-              files_sec => write!(w, "{files_sec:.2} windows/s").unwrap(),
-        },
-    )
-    .progress_chars("# ")
 }
 
 /// Thread count to use: `num` if non-zero, otherwise all available cores.

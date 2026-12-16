@@ -11,11 +11,9 @@ mod encoders;
 mod exif;
 mod image_file;
 mod isobmff;
+mod metric;
 mod name_fun;
 mod utils;
-
-#[cfg(feature = "ssim")]
-mod ssim;
 
 fn main() -> Result<()> {
     color_eyre::install()?;

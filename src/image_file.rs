@@ -237,7 +237,6 @@ impl ImageFile {
         self.metadata.filename.clone()
     }
 
-    #[cfg(feature = "ssim")]
     pub fn get_avif_bitmap(&self) -> Result<DynamicImage> {
         Ok(Reader::with_format(Cursor::new(&self.encoded_data), ImageFormat::Avif).decode()?)
     }

@@ -92,6 +92,7 @@ fn field_value(field: &SettingsField, app: &App) -> String {
         SettingsField::NameType => name_label(s.name_type),
         SettingsField::Keep => bool_label(s.keep),
         SettingsField::RemoveAlpha => bool_label(s.remove_alpha),
+        SettingsField::Score => bool_label(s.score),
     }
 }
 

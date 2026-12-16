@@ -60,6 +60,7 @@ pub enum SettingsField {
     NameType,
     Keep,
     RemoveAlpha,
+    Score,
 }
 
 impl SettingsField {
@@ -71,6 +72,7 @@ impl SettingsField {
         SettingsField::NameType,
         SettingsField::Keep,
         SettingsField::RemoveAlpha,
+        SettingsField::Score,
     ];
 
     pub fn label(self) -> &'static str {
@@ -82,6 +84,7 @@ impl SettingsField {
             SettingsField::NameType => "Name Type",
             SettingsField::Keep => "Keep Original",
             SettingsField::RemoveAlpha => "Remove Alpha",
+            SettingsField::Score => "SSIMULACRA 2",
         }
     }
 
@@ -119,8 +122,7 @@ pub enum RowState {
         orig: u64,
         enc: u64,
         elapsed: Duration,
-        ssim: Option<f64>,
-        psnr: Option<f64>,
+        score: Option<f64>,
         /// Where the AVIF was written; `None` in benchmark mode.
         output: Option<PathBuf>,
     },
@@ -149,12 +151,14 @@ pub struct ConvertSettings {
     pub name_type: Name,
     pub keep: bool,
     pub remove_alpha: bool,
+    /// Compute the SSIMULACRA 2 score of each result.
+    pub score: bool,
     /// Not editable in the popup; taken from `--priority`.
     pub priority: ThreadNice,
 }
 
 impl ConvertSettings {
-    pub fn from_globals(globals: &Globals) -> Self {
+    pub fn new(globals: &Globals, avif_cmd: &Avif) -> Self {
         ConvertSettings {
             quality: globals.quality,
             speed: globals.speed,
@@ -163,6 +167,7 @@ impl ConvertSettings {
             name_type: globals.name_type,
             keep: globals.keep,
             remove_alpha: globals.remove_alpha,
+            score: avif_cmd.score,
             priority: globals.priority,
         }
     }
@@ -311,12 +316,12 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(globals: &Globals) -> Self {
+    pub fn new(globals: &Globals, avif_cmd: &Avif) -> Self {
         App {
             tab: Tab::Convert,
             settings_open: false,
             active_field: SettingsField::Quality,
-            settings: ConvertSettings::from_globals(globals),
+            settings: ConvertSettings::new(globals, avif_cmd),
             job_status: JobStatus::Idle,
             cancel: Arc::new(AtomicBool::new(false)),
             rows: Vec::new(),
@@ -400,10 +405,7 @@ impl App {
             output_file: avif_cmd.output_file.clone(),
             priority: s.priority,
             cancel: Arc::new(AtomicBool::new(false)),
-            #[cfg(feature = "ssim")]
-            ssim: avif_cmd.ssim,
-            #[cfg(feature = "ssim")]
-            window_size: avif_cmd.window_size,
+            score: s.score,
         };
 
         if paths.is_empty() {
@@ -465,8 +467,7 @@ impl App {
                     orig_size,
                     enc_size,
                     elapsed,
-                    ssim,
-                    psnr,
+                    score,
                 } => {
                     self.total_orig += orig_size;
                     self.total_enc += enc_size;
@@ -475,8 +476,7 @@ impl App {
                         orig: orig_size,
                         enc: enc_size,
                         elapsed,
-                        ssim,
-                        psnr,
+                        score,
                         output,
                     };
                     (path, state)
@@ -525,6 +525,7 @@ impl App {
             }
             SettingsField::Keep => self.settings.keep = !self.settings.keep,
             SettingsField::RemoveAlpha => self.settings.remove_alpha = !self.settings.remove_alpha,
+            SettingsField::Score => self.settings.score = !self.settings.score,
         }
     }
 
@@ -551,6 +552,7 @@ impl App {
             }
             SettingsField::Keep => self.settings.keep = !self.settings.keep,
             SettingsField::RemoveAlpha => self.settings.remove_alpha = !self.settings.remove_alpha,
+            SettingsField::Score => self.settings.score = !self.settings.score,
         }
     }
 }
@@ -599,7 +601,7 @@ fn event_loop(
     avif_cmd: &Avif,
     globals: &Globals,
 ) -> Result<()> {
-    let mut app = App::new(globals);
+    let mut app = App::new(globals, avif_cmd);
     // Discover files immediately so the list is visible before the job starts.
     app.discover(avif_cmd);
 

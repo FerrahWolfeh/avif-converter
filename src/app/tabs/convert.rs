@@ -182,8 +182,7 @@ fn draw_file_table(f: &mut Frame, area: Rect, app: &App) {
                     orig,
                     enc,
                     elapsed,
-                    ssim,
-                    psnr,
+                    score,
                     output,
                 } => {
                     let output_name = output
@@ -200,14 +199,10 @@ fn draw_file_table(f: &mut Frame, area: Rect, app: &App) {
                         Color::Red
                     };
 
-                    let status_text = if !output_name.is_empty() {
-                        match (ssim, psnr) {
-                            (Some(s), Some(p)) => format!("✓ {output_name}  {s:.3}/{p:.1}dB"),
-                            _ => format!("✓ {output_name}"),
-                        }
-                    } else {
-                        "✓".to_string()
-                    };
+                    let mut status_text = format!("✓ {output_name}");
+                    if let Some(s) = score {
+                        status_text.push_str(&format!("  s2={s:.1}"));
+                    }
 
                     Row::new(vec![
                         Cell::from(name).style(Style::default().fg(Color::White)),

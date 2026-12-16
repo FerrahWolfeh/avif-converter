@@ -12,9 +12,6 @@ use crate::image_file::ImageFile;
 use crate::name_fun::Name;
 use crate::utils::sys_threads;
 
-#[cfg(feature = "ssim")]
-use crate::ssim::{calculate_psnr, calculate_ssim_and_diff};
-
 /// Events emitted by the encoding pipeline. Every per-file event carries the
 /// source path, which is the file's identity (file names are not unique).
 #[derive(Debug, Clone)]
@@ -30,9 +27,10 @@ pub enum ConvEvent {
         output: Option<PathBuf>,
         orig_size: u64,
         enc_size: u64,
+        /// Load + encode time; excludes scoring and saving.
         elapsed: Duration,
-        ssim: Option<f64>,
-        psnr: Option<f64>,
+        /// SSIMULACRA 2 against the source, if requested.
+        score: Option<f64>,
     },
     Error {
         path: PathBuf,
@@ -61,10 +59,8 @@ pub struct EncodeOpts {
     pub priority: ThreadNice,
     /// When set, no new file is started. Files already encoding finish.
     pub cancel: Arc<AtomicBool>,
-    #[cfg(feature = "ssim")]
-    pub ssim: bool,
-    #[cfg(feature = "ssim")]
-    pub window_size: u8,
+    /// Decode the result and compute its SSIMULACRA 2 score.
+    pub score: bool,
 }
 
 impl EncodeOpts {
@@ -82,10 +78,7 @@ impl EncodeOpts {
             output_file: None,
             priority: globals.priority,
             cancel: Arc::new(AtomicBool::new(false)),
-            #[cfg(feature = "ssim")]
-            ssim: false,
-            #[cfg(feature = "ssim")]
-            window_size: 8,
+            score: false,
         }
     }
 
@@ -165,17 +158,16 @@ fn encode_one(path: &Path, opts: &EncodeOpts, threads: usize) -> Result<ConvEven
         opts.bit_depth,
         opts.remove_alpha,
     )?;
+    let elapsed = started.elapsed();
 
-    #[cfg(feature = "ssim")]
-    let (ssim, psnr) = if opts.ssim {
-        let encoded = image.get_avif_bitmap()?;
-        let (s, _diff) = calculate_ssim_and_diff(&image.bitmap, &encoded, true, opts.window_size);
-        (Some(s), Some(calculate_psnr(&image.bitmap, &encoded)))
+    let score = if opts.score {
+        Some(crate::metric::ssimulacra2(
+            &image.bitmap,
+            &image.get_avif_bitmap()?,
+        )?)
     } else {
-        (None, None)
+        None
     };
-    #[cfg(not(feature = "ssim"))]
-    let (ssim, psnr) = (None, None);
 
     let output = if opts.benchmark {
         None
@@ -188,9 +180,8 @@ fn encode_one(path: &Path, opts: &EncodeOpts, threads: usize) -> Result<ConvEven
         output,
         orig_size,
         enc_size,
-        elapsed: started.elapsed(),
-        ssim,
-        psnr,
+        elapsed,
+        score,
     })
 }
 

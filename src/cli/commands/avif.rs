@@ -33,15 +33,10 @@ pub struct Avif {
     #[clap(short = 'N', long, default_value_t = false)]
     pub notify: bool,
 
-    /// Compute SSIM and PSNR for the encoded image.
-    #[cfg(feature = "ssim")]
+    /// Score each result with SSIMULACRA 2 (~90 visually lossless, 70 high,
+    /// 50 medium). Decodes the output again, so it costs extra time.
     #[clap(long, default_value_t = false)]
-    pub ssim: bool,
-
-    /// Window size for SSIM calculation.
-    #[cfg(feature = "ssim")]
-    #[clap(long, default_value_t = 8, requires = "ssim")]
-    pub window_size: u8,
+    pub score: bool,
 }
 
 impl Avif {
@@ -50,10 +45,7 @@ impl Avif {
         EncodeOpts {
             benchmark: self.benchmark,
             output_file: self.output_file.clone(),
-            #[cfg(feature = "ssim")]
-            ssim: self.ssim,
-            #[cfg(feature = "ssim")]
-            window_size: self.window_size,
+            score: self.score,
             ..EncodeOpts::from_globals(globals)
         }
     }
@@ -94,8 +86,7 @@ impl super::RunCmd for Avif {
                     orig_size,
                     enc_size,
                     elapsed,
-                    ssim,
-                    psnr,
+                    score,
                 } => {
                     success += 1;
                     total_orig += orig_size;
@@ -114,14 +105,8 @@ impl super::RunCmd for Avif {
                     if let Some(out) = output {
                         println!("    -> {}", out.display().cyan());
                     }
-                    if let (Some(s), Some(p)) = (ssim, psnr) {
-                        let psnr_str = format!("{p:.2} dB");
-                        let psnr_str = if p < 35.0 {
-                            psnr_str.red().to_string()
-                        } else {
-                            psnr_str.green().to_string()
-                        };
-                        println!("    SSIM: {s:.4}  PSNR: {psnr_str}");
+                    if let Some(s) = score {
+                        println!("    SSIMULACRA 2: {}", score_str(s));
                     }
                 }
                 ConvEvent::Error { path, error } => {
@@ -154,6 +139,16 @@ impl super::RunCmd for Avif {
         }
 
         Ok(())
+    }
+}
+
+/// Score coloured by the usual SSIMULACRA 2 bands.
+fn score_str(s: f64) -> String {
+    let text = format!("{s:.2}");
+    match s {
+        s if s >= 85.0 => text.green().to_string(),
+        s if s >= 70.0 => text.yellow().to_string(),
+        _ => text.red().to_string(),
     }
 }
 
