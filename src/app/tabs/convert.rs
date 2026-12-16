@@ -10,6 +10,7 @@ use ratatui::{
 };
 
 use crate::app::{App, JobStatus, RowState};
+use crate::encoders::avif::encode::Stage;
 
 // ─── Spinner ────────────────────────────────────────────────────────────────
 
@@ -152,21 +153,26 @@ fn draw_file_table(f: &mut Frame, area: Rect, app: &App) {
                     } else {
                         "—".to_string()
                     };
-                    // total is 0 while the image loads; done == total while
-                    // rav1e filters, the file is packaged, saved and scored.
-                    let (done, total) = progress.get();
-                    let (bar, status) = if total == 0 {
-                        let scan_pos = (app.tick as usize / 2) % 12;
-                        let bar = (0..12)
-                            .map(|i| if i == scan_pos { '▓' } else { '░' })
-                            .collect();
-                        (bar, "loading".to_string())
-                    } else if done < total {
-                        let filled = done * 12 / total;
-                        let bar = format!("{}{}", "▓".repeat(filled), "░".repeat(12 - filled));
-                        (bar, format!("{:>3}%", done * 100 / total))
-                    } else {
-                        ("▓".repeat(12), "finishing".to_string())
+                    let scanning = || -> String {
+                        let pos = (app.tick as usize / 2) % 12;
+                        (0..12).map(|i| if i == pos { '▓' } else { '░' }).collect()
+                    };
+                    let (bar, status): (String, std::borrow::Cow<str>) = match progress.stage() {
+                        Stage::Superblocks { done, total } if total > 0 => {
+                            let filled = (done * 12 / total).min(12);
+                            let bar = format!("{}{}", "▓".repeat(filled), "░".repeat(12 - filled));
+                            (bar, format!("{:>3}%", done * 100 / total).into())
+                        }
+                        Stage::Loading => (scanning(), "loading".into()),
+                        Stage::Preparing | Stage::Superblocks { .. } => {
+                            (scanning(), "preparing".into())
+                        }
+                        Stage::Deblocking => ("▓".repeat(12), "deblocking".into()),
+                        Stage::Cdef => ("▓".repeat(12), "CDEF".into()),
+                        Stage::Restoration => ("▓".repeat(12), "restoration".into()),
+                        Stage::Packaging => ("▓".repeat(12), "packaging".into()),
+                        Stage::Scoring => ("▓".repeat(12), "scoring".into()),
+                        Stage::Saving => ("▓".repeat(12), "saving".into()),
                     };
 
                     Row::new(vec![

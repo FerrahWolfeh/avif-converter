@@ -3233,6 +3233,13 @@ fn get_initial_cdfcontext<T: Pixel>(fi: &FrameInvariants<T>) -> CDFContext {
   cdf.unwrap_or_else(|| CDFContext::new(fi.base_q_idx))
 }
 
+/// avif-converter: progress reporting.
+fn report_stage<T: Pixel>(fi: &FrameInvariants<T>, stage: u8) {
+  if let Some(progress) = &fi.config.progress {
+    progress.stage.store(stage, std::sync::atomic::Ordering::Relaxed);
+  }
+}
+
 #[profiling::function]
 fn encode_tile_group<T: Pixel>(
   fi: &FrameInvariants<T>, fs: &mut FrameState<T>, inter_cfg: &InterConfig,
@@ -3242,6 +3249,7 @@ fn encode_tile_group<T: Pixel>(
   let mut blocks = FrameBlocks::new(fi.w_in_b, fi.h_in_b);
   let ti = &fi.sequence.tiling;
 
+  report_stage(fi, FrameProgress::SUPERBLOCKS); // avif-converter
   let initial_cdf = get_initial_cdfcontext(fi);
   // dynamic allocation: once per frame
   let mut cdfs = vec![initial_cdf; ti.tile_count()];
@@ -3264,6 +3272,7 @@ fn encode_tile_group<T: Pixel>(
    * frame rather than the frame itself so that deblocking is
    * available inside RDO when needed */
   /* TODO: Don't apply if lossless */
+  report_stage(fi, FrameProgress::DEBLOCK); // avif-converter
   let levels = fs.apply_tile_state_mut(|ts| {
     let rec = &mut ts.rec;
     deblock_filter_optimize(
@@ -3299,12 +3308,14 @@ fn encode_tile_group<T: Pixel>(
 
     /* TODO: Don't apply if lossless */
     if fi.sequence.enable_cdef {
+      report_stage(fi, FrameProgress::CDEF); // avif-converter
       fs.apply_tile_state_mut(|ts| {
         let rec = &mut ts.rec;
         cdef_filter_tile(fi, &deblocked_frame, &blocks.as_tile_blocks(), rec);
       });
     }
     /* TODO: Don't apply if lossless */
+    report_stage(fi, FrameProgress::RESTORATION); // avif-converter
     fs.restoration.lrf_filter_frame(
       Arc::get_mut(&mut fs.rec).unwrap(),
       &deblocked_frame,
@@ -3313,6 +3324,7 @@ fn encode_tile_group<T: Pixel>(
   } else {
     /* TODO: Don't apply if lossless */
     if fi.sequence.enable_cdef {
+      report_stage(fi, FrameProgress::CDEF); // avif-converter
       let deblocked_frame = (*fs.rec).clone();
       fs.apply_tile_state_mut(|ts| {
         let rec = &mut ts.rec;
@@ -3321,6 +3333,7 @@ fn encode_tile_group<T: Pixel>(
     }
   }
 
+  report_stage(fi, FrameProgress::WRITING); // avif-converter
   let (idx_max, max_len) = raw_tiles
     .iter()
     .map(Vec::len)
@@ -3582,7 +3595,7 @@ fn encode_tile<'a, T: Pixel>(
       }
       // avif-converter: progress reporting, one tick per coded superblock.
       if let Some(progress) = &fi.config.progress {
-        progress.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        progress.superblocks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
       }
     }
   }

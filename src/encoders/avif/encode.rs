@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -29,22 +29,77 @@ pub struct EncodedImage {
 /// rav1e's superblock size for our configuration (no 128×128 superblocks).
 const SUPERBLOCK: usize = 64;
 
-/// Superblocks coded so far, out of the total for one image (colour plus
-/// alpha). Shared with the UI; the counter itself is bumped inside rav1e.
+/// Where one image is in its conversion. Shared with the UI: our own steps
+/// are set here and in the pipeline, rav1e's from inside the encoder.
 #[derive(Debug, Default)]
 pub struct EncodeProgress {
-    done: Arc<AtomicUsize>,
+    /// Superblock counter and frame pass, updated by rav1e.
+    frame: Arc<FrameProgress>,
+    /// Superblocks for the whole image (colour plus alpha); 0 until loaded.
     total: AtomicUsize,
+    step: AtomicU8,
 }
 
+/// What [`EncodeProgress::stage`] reports, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Loading,
+    /// rav1e is setting up a frame (colour or alpha).
+    Preparing,
+    Superblocks {
+        done: usize,
+        total: usize,
+    },
+    Deblocking,
+    Cdef,
+    Restoration,
+    /// rav1e writes the frame; we wrap it in the AVIF container.
+    Packaging,
+    Scoring,
+    Saving,
+}
+
+/// Our own steps; while `ENCODING`, rav1e's frame stage applies.
 impl EncodeProgress {
-    /// `(done, total)`. `total` is 0 until the image is loaded; `done ==
-    /// total` while rav1e runs its filters and the file is packaged.
-    pub fn get(&self) -> (usize, usize) {
-        (
-            self.done.load(Ordering::Relaxed),
-            self.total.load(Ordering::Relaxed),
-        )
+    const LOADING: u8 = 0;
+    const ENCODING: u8 = 1;
+    const PACKAGING: u8 = 2;
+    const SCORING: u8 = 3;
+    const SAVING: u8 = 4;
+
+    pub fn stage(&self) -> Stage {
+        let load = |a: &AtomicU8| a.load(Ordering::Relaxed);
+        match load(&self.step) {
+            Self::LOADING => Stage::Loading,
+            Self::ENCODING => match load(&self.frame.stage) {
+                FrameProgress::SUPERBLOCKS => Stage::Superblocks {
+                    done: self.frame.superblocks.load(Ordering::Relaxed),
+                    total: self.total.load(Ordering::Relaxed),
+                },
+                FrameProgress::DEBLOCK => Stage::Deblocking,
+                FrameProgress::CDEF => Stage::Cdef,
+                FrameProgress::RESTORATION => Stage::Restoration,
+                FrameProgress::WRITING => Stage::Packaging,
+                _ => Stage::Preparing,
+            },
+            Self::PACKAGING => Stage::Packaging,
+            Self::SCORING => Stage::Scoring,
+            _ => Stage::Saving,
+        }
+    }
+
+    pub fn set_scoring(&self) {
+        self.step.store(Self::SCORING, Ordering::Relaxed);
+    }
+
+    pub fn set_saving(&self) {
+        self.step.store(Self::SAVING, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn superblocks(&self) -> (usize, usize) {
+        let get = |a: &AtomicUsize| a.load(Ordering::Relaxed);
+        (get(&self.frame.superblocks), get(&self.total))
     }
 }
 
@@ -287,7 +342,8 @@ impl Encoder {
             let superblocks = width.div_ceil(SUPERBLOCK) * height.div_ceil(SUPERBLOCK);
             let encodes = if alpha.is_some() { 2 } else { 1 };
             p.total.store(superblocks * encodes, Ordering::Relaxed);
-            Arc::clone(&p.done)
+            p.step.store(EncodeProgress::ENCODING, Ordering::Relaxed);
+            Arc::clone(&p.frame)
         });
 
         trace!("Encoding color channel");
@@ -326,6 +382,9 @@ impl Encoder {
         });
 
         let (color, alpha) = (color?, alpha.transpose()?);
+        if let Some(p) = &self.progress {
+            p.step.store(EncodeProgress::PACKAGING, Ordering::Relaxed);
+        }
 
         let avif_file = Aviffy::new()
             .matrix_coefficients(constants::MatrixCoefficients::Bt601)
@@ -557,7 +616,7 @@ struct Av1EncodeConfig {
     pub threads: usize,
     pub chroma_sampling: ChromaSampling,
     pub color_description: Option<ColorDescription>,
-    pub progress: Option<Arc<AtomicUsize>>,
+    pub progress: Option<Arc<FrameProgress>>,
 }
 
 fn rav1e_config(p: &Av1EncodeConfig) -> Config {
@@ -659,6 +718,12 @@ fn encode_to_av1<P: Pixel>(
     p: &Av1EncodeConfig,
     init: impl FnOnce(&mut Frame<P>) -> Result<()>,
 ) -> Result<Vec<u8>> {
+    if let Some(progress) = &p.progress {
+        // The alpha encode follows the colour one; don't show its last pass.
+        progress
+            .stage
+            .store(FrameProgress::PREPARING, Ordering::Relaxed);
+    }
     let mut ctx: Context<P> = rav1e_config(p).new_context()?;
     let mut frame = ctx.new_frame();
 
@@ -718,7 +783,11 @@ mod tests {
                 .with_progress(Arc::clone(&progress))
                 .encode_rgb(Img::new(&rgb[..], w, h))
                 .unwrap();
-            assert_eq!(progress.get(), (sbs, sbs), "colour only, speed {speed}");
+            assert_eq!(
+                progress.superblocks(),
+                (sbs, sbs),
+                "colour only, speed {speed}"
+            );
 
             let progress = Arc::new(EncodeProgress::default());
             encoder()
@@ -726,7 +795,7 @@ mod tests {
                 .encode_rgba(Img::new(&rgba[..], w, h))
                 .unwrap();
             assert_eq!(
-                progress.get(),
+                progress.superblocks(),
                 (2 * sbs, 2 * sbs),
                 "colour + alpha, speed {speed}"
             );

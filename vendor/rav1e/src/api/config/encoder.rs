@@ -115,10 +115,34 @@ pub struct EncoderConfig {
   /// Settings which affect the encoding speed vs. quality trade-off.
   pub speed_settings: SpeedSettings,
 
-  /// avif-converter: incremented once per encoded superblock (64×64), from
-  /// every tile thread, so callers can show progress within a frame.
+  /// avif-converter: progress within a frame, for callers to display.
   #[serde(skip)]
-  pub progress: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+  pub progress: Option<std::sync::Arc<FrameProgress>>,
+}
+
+/// avif-converter: where the encoder is inside a frame. Updated from the
+/// encoding threads with relaxed atomics; read it from anywhere.
+#[derive(Debug, Default)]
+pub struct FrameProgress {
+  /// Superblocks (64×64) coded so far, across all tiles.
+  pub superblocks: std::sync::atomic::AtomicUsize,
+  /// The frame-wide pass running now: one of the `FrameProgress::*` stages.
+  pub stage: std::sync::atomic::AtomicU8,
+}
+
+impl FrameProgress {
+  /// Before tile coding: lookahead and frame setup.
+  pub const PREPARING: u8 = 0;
+  /// Coding superblocks, all tiles in parallel.
+  pub const SUPERBLOCKS: u8 = 1;
+  /// Deblocking filter: level search and filtering (whole frame).
+  pub const DEBLOCK: u8 = 2;
+  /// CDEF filter (whole frame).
+  pub const CDEF: u8 = 3;
+  /// Loop restoration filter (whole frame).
+  pub const RESTORATION: u8 = 4;
+  /// Filters done; writing the frame's bitstream.
+  pub const WRITING: u8 = 5;
 }
 
 /// Default preset for `EncoderConfig`: it is a balance between quality and

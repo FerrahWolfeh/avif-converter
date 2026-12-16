@@ -168,11 +168,12 @@ fn encode_one(
         threads,
         opts.bit_depth,
         opts.remove_alpha,
-        Some(progress),
+        Some(Arc::clone(&progress)),
     )?;
     let elapsed = started.elapsed();
 
     let score = if opts.score {
+        progress.set_scoring();
         Some(crate::metric::ssimulacra2(
             &image.bitmap,
             &image.get_avif_bitmap()?,
@@ -184,6 +185,7 @@ fn encode_one(
     let output = if opts.benchmark {
         None
     } else {
+        progress.set_saving();
         Some(image.save_avif(opts.output_file.clone(), opts.name_type, opts.keep)?)
     };
 
