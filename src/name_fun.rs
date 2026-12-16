@@ -8,12 +8,17 @@ use crate::image_file::ImageFile;
 #[derive(Debug, ValueEnum, Copy, Clone, Default)]
 #[repr(u8)]
 pub enum Name {
+    /// The source's name: foto.png becomes foto.avif.
     #[default]
-    MD5,
-    SHA256,
-    Blake2,
-    Random,
     Same,
+    /// MD5 of the AVIF.
+    MD5,
+    /// SHA-256 of the AVIF.
+    SHA256,
+    /// BLAKE2b (128 bits) of the AVIF.
+    Blake2,
+    /// 32 random letters and digits.
+    Random,
 }
 
 type Blake2b32char = Blake2b<U16>;

@@ -204,7 +204,16 @@ impl ImageFile {
         self.bitmap.color().has_alpha() && self.bitmap.to_rgba8().pixels().any(|p| p.0[3] != 255)
     }
 
-    pub fn save_avif(&self, path: Option<PathBuf>, name: Name, replace: bool) -> Result<PathBuf> {
+    /// Writes the AVIF next to the source, or to `path` (a file, or a
+    /// directory for it). An existing file there is left alone unless
+    /// `overwrite`, or unless it already holds these bytes.
+    pub fn save_avif(
+        &self,
+        path: Option<PathBuf>,
+        name: Name,
+        replace: bool,
+        overwrite: bool,
+    ) -> Result<PathBuf> {
         let fname = name.generate_name(self);
         let binding = self.metadata.path.canonicalize()?;
         let fpath = binding.parent().unwrap();
@@ -218,15 +227,28 @@ impl ImageFile {
             }
         });
 
-        // Always write to a temporary file first for safety.
-        if let Some(parent) = target_path.parent() {
-            fs::create_dir_all(parent)?;
+        let same_bytes = || fs::read(&target_path).is_ok_and(|d| d == self.encoded_data);
+        if target_path.exists() && !overwrite && !same_bytes() {
+            bail!(
+                "{} already exists (--overwrite writes over it)",
+                target_path.display()
+            );
         }
-        let temp_file_path = fpath.join(format!(".{fname}.tmp"));
-        fs::write(&temp_file_path, &self.encoded_data)?;
 
-        // Atomically move the temporary file to the final target path.
-        fs::rename(&temp_file_path, &target_path)?;
+        // Write a temporary file beside the target, then rename it over: the
+        // target is never half written, and the rename stays on one
+        // filesystem.
+        let target_dir = match target_path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        fs::create_dir_all(&target_dir)?;
+        let temp_file_path = target_dir.join(format!(".{fname}.avif.tmp"));
+        fs::write(&temp_file_path, &self.encoded_data)?;
+        if let Err(e) = fs::rename(&temp_file_path, &target_path) {
+            let _ = fs::remove_file(&temp_file_path);
+            return Err(e.into());
+        }
 
         if replace {
             // Remove the original, unless the AVIF was written over it.

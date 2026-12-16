@@ -101,11 +101,14 @@ avif-converter watch /path/to/images/
 
 ### Naming Strategies
 
-- `--name-type md5` (default): Hash output filename with MD5
+- `--name-type same` (default): Use same name as input file
+- `--name-type md5`: Hash output filename with MD5
 - `--name-type sha256`: Hash output filename with SHA256
 - `--name-type blake2`: Hash output filename with Blake2
 - `--name-type random`: Generate random output filename
-- `--name-type same`: Use same name as input file
+
+An existing file with the output's name is left alone (an error for that
+image) unless it already holds the same AVIF; `--overwrite` writes over it.
 
 ## Development Guidelines
 
@@ -159,7 +162,7 @@ Uses the `log` and `env_logger` crates for debug and trace level logging.
 - Speed: 1-10 (default: 4)
 - Bit Depth: 8, 10, 12 (default: 10)
 - Threads: Auto-detected CPU count (default: 0 for auto)
-- Naming: MD5 hashing (default: MD5)
+- Naming: same name as the input (default: same)
 
 ## Desktop Integration
 

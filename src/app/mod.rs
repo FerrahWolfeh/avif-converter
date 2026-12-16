@@ -157,6 +157,8 @@ pub struct ConvertSettings {
     pub threads: usize,
     pub name_type: Name,
     pub replace: bool,
+    /// Not editable in the popup; taken from `--overwrite`.
+    pub overwrite: bool,
     pub remove_alpha: bool,
     /// Compute the SSIMULACRA 2 score of each result.
     pub score: bool,
@@ -175,6 +177,7 @@ impl ConvertSettings {
             threads: encode.threads,
             name_type: encode.name_type,
             replace: encode.replace,
+            overwrite: encode.overwrite,
             remove_alpha: encode.remove_alpha,
             score: convert.score,
             priority: encode.priority,
@@ -412,6 +415,7 @@ impl App {
             threads: s.threads,
             name_type: s.name_type,
             replace: s.replace,
+            overwrite: s.overwrite,
             remove_alpha: s.remove_alpha,
             benchmark: convert.benchmark,
             output_file: convert.output_file.clone(),

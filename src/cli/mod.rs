@@ -80,15 +80,19 @@ pub struct EncodeArgs {
     #[clap(long, default_value = "auto", value_name = "GRID")]
     pub grid: GridMode,
 
-    /// How the output file is named: a hash of the AVIF, random, or the
-    /// source's own name.
-    #[clap(short, long, value_enum, default_value_t = Name::MD5)]
+    /// How the output file is named.
+    #[clap(short, long, value_enum, default_value_t = Name::Same)]
     pub name_type: Name,
 
     /// Delete each original once its AVIF is saved. Off by default: the
     /// originals stay.
     #[clap(long)]
     pub replace: bool,
+
+    /// Write over an existing file with the output's name. Without it, the
+    /// file is skipped with an error (unless it holds the same AVIF).
+    #[clap(long)]
+    pub overwrite: bool,
 
     /// Drop the alpha channel, making transparent images opaque.
     #[clap(long)]
