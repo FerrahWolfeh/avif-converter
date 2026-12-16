@@ -1,7 +1,6 @@
 use crate::encoders::avif::encode::Encoder;
 use color_eyre::eyre::{bail, Result};
 use image::{imageops::overlay, DynamicImage, ImageBuffer, ImageFormat, ImageReader as Reader};
-use indicatif::ProgressBar;
 use log::debug;
 use std::{
     fs::{self, File},
@@ -98,7 +97,7 @@ impl ImageFile {
             let (width, height) = (raw_image.width(), raw_image.height());
 
             if width < 32 {
-                bail!("Image width too small for encode!")
+                bail!("Image width too small for encode!");
             }
 
             if remove_alpha && raw_image.color().has_alpha() {
@@ -132,7 +131,7 @@ impl ImageFile {
         let (width, height) = (raw_image.width(), raw_image.height());
 
         if width < 32 {
-            bail!("Image width too small for encode!")
+            bail!("Image width too small for encode!");
         }
 
         if remove_alpha && raw_image.color().has_alpha() {
@@ -174,7 +173,6 @@ impl ImageFile {
         threads: usize,
         depth: u8,
         remove_alpha: bool,
-        progress: Option<ProgressBar>,
     ) -> Result<u64> {
         if !self.is_loaded() {
             self.load_image_data(remove_alpha)?;
@@ -194,10 +192,6 @@ impl ImageFile {
         }
 
         encoder.encode(self)?;
-
-        if let Some(pb) = progress {
-            pb.inc(1);
-        }
 
         Ok(self.encoded_data.len() as u64)
     }
@@ -244,12 +238,7 @@ impl ImageFile {
     }
 
     #[cfg(feature = "ssim")]
-    pub fn get_avif_bitmap(&self) -> DynamicImage {
-        let mut image_data = Reader::new(Cursor::new(&self.encoded_data));
-        let format = ImageFormat::Avif;
-
-        image_data.set_format(format);
-
-        image_data.decode().unwrap()
+    pub fn get_avif_bitmap(&self) -> Result<DynamicImage> {
+        Ok(Reader::with_format(Cursor::new(&self.encoded_data), ImageFormat::Avif).decode()?)
     }
 }

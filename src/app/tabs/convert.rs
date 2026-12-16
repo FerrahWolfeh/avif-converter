@@ -184,9 +184,13 @@ fn draw_file_table(f: &mut Frame, area: Rect, app: &App) {
                     elapsed,
                     ssim,
                     psnr,
-                    output_name,
-                    output_path: _,
+                    output,
                 } => {
+                    let output_name = output
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy())
+                        .unwrap_or_default();
                     let name = truncate(&row.name, name_w);
                     let (delta_str, delta_col) = delta_color(*orig, *enc);
                     let bar = size_bar(*orig, *enc, 12);
@@ -341,19 +345,20 @@ fn draw_totals(f: &mut Frame, area: Rect, app: &App) {
             }
         }
         JobStatus::Running => "  Encoding…".to_string(),
+        JobStatus::Stopping => "  Stopping after the files in progress…".to_string(),
         JobStatus::Done => {
-            if let Some(d) = app.run_elapsed {
-                format!("  Done in {d:.2?}")
-            } else {
-                "  Done".to_string()
+            let verb = if app.run_cancelled { "Stopped" } else { "Done" };
+            match app.run_elapsed {
+                Some(d) => format!("  {verb} after {d:.2?}"),
+                None => format!("  {verb}"),
             }
         }
     };
 
-    let err_str = if errors > 0 {
-        format!("  ! {errors} error(s)")
-    } else {
-        String::new()
+    let err_str = match (&app.message, errors) {
+        (Some(msg), _) => format!("  ! {msg}"),
+        (None, 0) => String::new(),
+        (None, n) => format!("  ! {n} error(s)"),
     };
 
     let ratio_col = if app.total_enc < app.total_orig.max(1) {
@@ -369,7 +374,7 @@ fn draw_totals(f: &mut Frame, area: Rect, app: &App) {
         Span::styled(progress_bar, Style::default().fg(Color::Cyan)),
         Span::styled("  Files: ", Style::default().fg(Color::DarkGray)),
         Span::styled(
-            format!("{done}/{}", total.saturating_sub(skipped)),
+            format!("{done}/{total}"),
             Style::default()
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD),

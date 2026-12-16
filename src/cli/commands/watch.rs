@@ -1,19 +1,23 @@
-use std::{path::PathBuf, time::Instant};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use bytesize::ByteSize;
 use clap::Args;
 use color_eyre::Result;
 use log::{error, info};
-use notify::{event::CreateKind, Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use threadpool::ThreadPool;
+use notify::event::{AccessKind, AccessMode, ModifyKind, RenameMode};
+use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
-use crate::{
-    cli::Args as Globals,
-    image_file::ImageFile,
-    utils::{sys_threads, truncate_str},
-};
+use crate::cli::Args as Globals;
+use crate::core::pipeline::{run_pipeline, ConvEvent, EncodeOpts};
+use crate::image_file::ImageFile;
 
 use super::RunCmd;
+
+/// How long to wait for more events before converting a batch.
+const SETTLE: Duration = Duration::from_secs(1);
 
 #[derive(Args, Debug, Clone)]
 #[clap(about = "Watch a directory for new images and convert them automatically")]
@@ -25,67 +29,73 @@ pub struct Watch {
 
 impl RunCmd for Watch {
     fn run(self, globals: &Globals) -> Result<()> {
-        info!("Watching {:?}", self.path);
-        if let Err(e) = self.watch_loop(globals) {
-            error!("Watcher error: {e:?}");
-        }
-        Ok(())
-    }
-}
-
-impl Watch {
-    fn watch_loop(&self, globals: &Globals) -> notify::Result<()> {
-        let pool =
-            ThreadPool::with_name("Encoder Thread".to_string(), sys_threads(globals.threads));
-
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, rx) = mpsc::channel();
         let mut watcher = RecommendedWatcher::new(tx, Config::default())?;
         watcher.watch(&self.path, RecursiveMode::Recursive)?;
+        info!("Watching {:?}", self.path);
 
-        for result in rx {
-            match result {
-                Ok(event) if event.kind == EventKind::Create(CreateKind::File) => {
-                    for path in event.paths {
-                        let globals = globals.clone();
-                        pool.execute(move || {
-                            if let Err(e) = conv_file(&path, &globals) {
-                                error!("Failed to convert {:?}: {e}", path);
-                            }
-                        });
-                    }
-                }
-                Err(e) => error!("{e:?}"),
-                _ => {}
+        // Block for the first event, then gather the rest of the burst.
+        while let Ok(first) = rx.recv() {
+            let mut batch = BTreeSet::new();
+            collect(first, &mut batch);
+            while let Ok(ev) = rx.recv_timeout(SETTLE) {
+                collect(ev, &mut batch);
             }
+            convert(batch.into_iter().collect(), globals);
         }
-
         Ok(())
     }
 }
 
-fn conv_file(path: &std::path::Path, globals: &Globals) -> Result<()> {
-    let mut image = ImageFile::new_from_path(path)?;
-    let orig_size = image.metadata.size;
-    let start = Instant::now();
+/// Keeps paths of files that were finished being written or moved in.
+/// `.avif` files are skipped: they are our own output.
+fn collect(event: notify::Result<Event>, batch: &mut BTreeSet<PathBuf>) {
+    let event = match event {
+        Ok(e) => e,
+        Err(e) => return error!("{e:?}"),
+    };
+    let path = match event.kind {
+        EventKind::Access(AccessKind::Close(AccessMode::Write)) => event.paths.first(),
+        EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Both)) => {
+            event.paths.last()
+        }
+        _ => None,
+    };
+    if let Some(p) = path {
+        let is_avif = p
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("avif"));
+        if !is_avif && p.is_file() && ImageFile::new_from_path(p).is_ok() {
+            batch.insert(p.clone());
+        }
+    }
+}
 
-    let enc_size = image.convert_to_avif_stored(
-        globals.quality,
-        globals.speed,
-        1,
-        globals.bit_depth,
-        globals.remove_alpha,
-        None,
-    )?;
-
-    image.save_avif(None, globals.name_type, globals.keep)?;
-
-    info!(
-        "'{}' {} → {} ({:.2?})",
-        truncate_str(&image.metadata.filename, 32),
-        ByteSize::b(orig_size),
-        ByteSize::b(enc_size),
-        start.elapsed()
-    );
-
-    Ok(())
+fn convert(files: Vec<PathBuf>, globals: &Globals) {
+    if files.is_empty() {
+        return;
+    }
+    let opts = EncodeOpts::from_globals(globals);
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || run_pipeline(files, opts, tx));
+    for event in rx {
+        match event {
+            ConvEvent::Done {
+                path,
+                orig_size,
+                enc_size,
+                elapsed,
+                ..
+            } => info!(
+                "{} {} -> {} ({elapsed:.2?})",
+                path.display(),
+                ByteSize::b(orig_size),
+                ByteSize::b(enc_size),
+            ),
+            ConvEvent::Error { path, error } => {
+                error!("Failed to convert {}: {error}", path.display())
+            }
+            ConvEvent::Begin { .. } | ConvEvent::Finished { .. } => {}
+        }
+    }
 }

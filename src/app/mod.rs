@@ -6,12 +6,7 @@ use std::sync::{mpsc::Receiver, Arc};
 use std::time::{Duration, Instant};
 
 use color_eyre::Result;
-use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind},
-    execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
-};
-use ratatui::{backend::CrosstermBackend, Terminal};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 
 use crate::cli::commands::avif::Avif;
 use crate::cli::Args as Globals;
@@ -19,6 +14,7 @@ use crate::cli::ThreadNice;
 use crate::core::pipeline::{run_pipeline, ConvEvent, EncodeOpts};
 use crate::name_fun::Name;
 use crate::utils::parse_files;
+use std::path::PathBuf;
 
 // ─── Tab ────────────────────────────────────────────────────────────────────
 
@@ -106,6 +102,8 @@ impl SettingsField {
 pub enum JobStatus {
     Idle,
     Running,
+    /// Stop requested; waiting for the files already encoding to finish.
+    Stopping,
     Done,
 }
 
@@ -123,9 +121,8 @@ pub enum RowState {
         elapsed: Duration,
         ssim: Option<f64>,
         psnr: Option<f64>,
-        output_name: String,
-        /// Full path to the encoded AVIF file, used by the Inspect tab.
-        output_path: std::path::PathBuf,
+        /// Where the AVIF was written; `None` in benchmark mode.
+        output: Option<PathBuf>,
     },
     Error(String),
 }
@@ -134,8 +131,8 @@ pub enum RowState {
 pub struct FileRow {
     pub name: String,
     pub orig_size: u64,
-    /// Full path used when assembling the encode job list.
-    pub path: std::path::PathBuf,
+    /// Source path; identifies the row (names are not unique).
+    pub path: PathBuf,
     /// If true this file is excluded from the next encode run.
     pub skipped: bool,
     pub state: RowState,
@@ -152,6 +149,8 @@ pub struct ConvertSettings {
     pub name_type: Name,
     pub keep: bool,
     pub remove_alpha: bool,
+    /// Not editable in the popup; taken from `--priority`.
+    pub priority: ThreadNice,
 }
 
 impl ConvertSettings {
@@ -164,6 +163,7 @@ impl ConvertSettings {
             name_type: globals.name_type,
             keep: globals.keep,
             remove_alpha: globals.remove_alpha,
+            priority: globals.priority,
         }
     }
 }
@@ -298,6 +298,12 @@ pub struct App {
     pub total_enc: u64,
     pub run_elapsed: Option<Duration>,
     pub pipeline_done: bool,
+    /// The last run was stopped before all files were encoded.
+    pub run_cancelled: bool,
+    /// Last error that is not tied to a file, shown in the totals bar.
+    pub message: Option<String>,
+    /// `q` was pressed while running: quit once the pipeline finishes.
+    quit_pending: bool,
 
     pub inspect: InspectState,
     pub tick: u64,
@@ -322,6 +328,9 @@ impl App {
             total_enc: 0,
             run_elapsed: None,
             pipeline_done: false,
+            run_cancelled: false,
+            message: None,
+            quit_pending: false,
             inspect: InspectState::new(),
             tick: 0,
             rx: None,
@@ -332,8 +341,6 @@ impl App {
     /// Called at startup so the user sees the file list before pressing Enter.
     pub fn discover(&mut self, avif_cmd: &Avif) {
         let files = parse_files(&avif_cmd.path, avif_cmd.depth);
-        let mut files = files;
-        files.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
         self.total_files = files.len();
         // Preserve existing skip flags when re-discovering (c=clear re-uses this).
         self.rows = files
@@ -358,7 +365,9 @@ impl App {
 
     /// Start encoding with the current settings.
     pub fn start_pipeline(&mut self, avif_cmd: &Avif) {
-        // Reset rows to Queued (preserve skipped state).
+        // Sources removed by a previous run (keep = off) can't be re-encoded.
+        self.rows.retain(|r| r.path.is_file());
+        self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
         self.rows
             .iter_mut()
             .for_each(|r| r.state = RowState::Queued);
@@ -368,54 +377,55 @@ impl App {
         self.total_enc = 0;
         self.run_elapsed = None;
         self.pipeline_done = false;
-        self.cancel = Arc::new(AtomicBool::new(false));
-        self.job_status = JobStatus::Running;
+        self.message = None;
 
-        // Only encode non-skipped files.
-        let paths: Vec<std::path::PathBuf> = self
+        let paths: Vec<PathBuf> = self
             .rows
             .iter()
             .filter(|r| !r.skipped)
             .map(|r| r.path.clone())
             .collect();
+        self.total_files = paths.len();
+
+        let s = &self.settings;
+        let opts = EncodeOpts {
+            quality: s.quality,
+            speed: s.speed,
+            bit_depth: s.bit_depth,
+            threads: s.threads,
+            name_type: s.name_type,
+            keep: s.keep,
+            remove_alpha: s.remove_alpha,
+            benchmark: avif_cmd.benchmark,
+            output_file: avif_cmd.output_file.clone(),
+            priority: s.priority,
+            cancel: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "ssim")]
+            ssim: avif_cmd.ssim,
+            #[cfg(feature = "ssim")]
+            window_size: avif_cmd.window_size,
+        };
 
         if paths.is_empty() {
             self.job_status = JobStatus::Done;
             return;
         }
+        if let Err(e) = opts.validate(paths.len()) {
+            self.message = Some(e.to_string());
+            self.job_status = JobStatus::Idle;
+            return;
+        }
 
-        let opts = EncodeOpts {
-            quality: self.settings.quality,
-            speed: self.settings.speed,
-            bit_depth: self.settings.bit_depth,
-            threads: self.settings.threads,
-            name_type: self.settings.name_type,
-            keep: self.settings.keep,
-            remove_alpha: self.settings.remove_alpha,
-            benchmark: avif_cmd.benchmark,
-            output_file: avif_cmd.output_file.clone(),
-            depth: avif_cmd.depth,
-            priority: ThreadNice::Default,
-            quiet: false,
-            cancel: Arc::clone(&self.cancel),
-            #[cfg(feature = "ssim")]
-            ssim: avif_cmd.ssim,
-            #[cfg(feature = "ssim")]
-            ssim_save: avif_cmd.ssim_save,
-            #[cfg(feature = "ssim")]
-            window_size: avif_cmd.window_size,
-        };
-
+        self.cancel = Arc::clone(&opts.cancel);
+        self.job_status = JobStatus::Running;
         let (tx, rx) = std::sync::mpsc::channel::<ConvEvent>();
         self.rx = Some(rx);
-
-        std::thread::spawn(move || {
-            let _ = run_pipeline(&paths, opts, tx);
-        });
+        std::thread::spawn(move || run_pipeline(paths, opts, tx));
     }
 
     pub fn stop_pipeline(&mut self) {
         self.cancel.store(true, Ordering::SeqCst);
+        self.job_status = JobStatus::Stopping;
     }
 
     pub fn clear_results(&mut self, avif_cmd: &Avif) {
@@ -426,6 +436,7 @@ impl App {
         self.total_enc = 0;
         self.run_elapsed = None;
         self.pipeline_done = false;
+        self.message = None;
         self.rx = None;
         // Re-discover so the list is refreshed.
         self.discover(avif_cmd);
@@ -441,23 +452,16 @@ impl App {
         };
 
         while let Ok(event) = rx.try_recv() {
-            match event {
-                // Pipeline re-sends the file list; update sizes in case they differ.
-                ConvEvent::FileList { .. } => {}
-                ConvEvent::Started { total } => {
-                    self.total_files = total;
-                }
-                ConvEvent::FileBegin { name } => {
-                    if let Some(row) = self.rows.iter_mut().find(|r| r.name == name) {
-                        row.state = RowState::Encoding {
-                            since: Instant::now(),
-                        };
-                    }
-                }
-                ConvEvent::FileDone {
-                    name,
-                    output_name,
-                    output_path,
+            let (path, state) = match event {
+                ConvEvent::Begin { path } => (
+                    path,
+                    RowState::Encoding {
+                        since: Instant::now(),
+                    },
+                ),
+                ConvEvent::Done {
+                    path,
+                    output,
                     orig_size,
                     enc_size,
                     elapsed,
@@ -467,51 +471,39 @@ impl App {
                     self.total_orig += orig_size;
                     self.total_enc += enc_size;
                     self.done_count += 1;
-
-                    let new_state = RowState::Done {
+                    let state = RowState::Done {
                         orig: orig_size,
                         enc: enc_size,
                         elapsed,
                         ssim,
                         psnr,
-                        output_name,
-                        output_path,
+                        output,
                     };
-                    if let Some(row) = self.rows.iter_mut().find(|r| r.name == name) {
-                        row.state = new_state;
-                    } else {
-                        self.rows.push(FileRow {
-                            name,
-                            orig_size,
-                            path: std::path::PathBuf::new(),
-                            skipped: false,
-                            state: new_state,
-                        });
-                    }
+                    (path, state)
                 }
-                ConvEvent::FileError { name, error } => {
+                ConvEvent::Error { path, error } => {
                     self.error_count += 1;
-                    if let Some(row) = self.rows.iter_mut().find(|r| r.name == name) {
-                        row.state = RowState::Error(error);
-                    } else {
-                        self.rows.push(FileRow {
-                            name,
-                            orig_size: 0,
-                            path: std::path::PathBuf::new(),
-                            skipped: false,
-                            state: RowState::Error(error),
-                        });
-                    }
+                    (path, RowState::Error(error))
                 }
-                ConvEvent::Complete { elapsed, .. } => {
+                ConvEvent::Finished { elapsed, cancelled } => {
                     self.run_elapsed = Some(elapsed);
+                    self.run_cancelled = cancelled;
                     self.pipeline_done = true;
                     self.job_status = JobStatus::Done;
+                    continue;
                 }
+            };
+            if let Some(row) = self.rows.iter_mut().find(|r| r.path == path) {
+                row.state = state;
             }
         }
 
         self.tick = self.tick.wrapping_add(1);
+    }
+
+    /// No job is running or stopping.
+    pub fn is_idle(&self) -> bool {
+        matches!(self.job_status, JobStatus::Idle | JobStatus::Done)
     }
 
     // ─── Settings field mutation ──────────────────────────────────────────
@@ -582,52 +574,71 @@ fn cycle_name(current: Name, dir: i32) -> Name {
 // ─── Entry point ─────────────────────────────────────────────────────────────
 
 pub fn run(avif_cmd: Avif, globals: &Globals) -> Result<()> {
-    enable_raw_mode()?;
-    let mut stdout = std::io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
+    install_panic_hook();
+    let mut terminal = ratatui::try_init()?;
+    let result = event_loop(&mut terminal, &avif_cmd, globals);
+    ratatui::restore();
+    result
+}
 
+/// Restores the terminal before a panic on the UI thread is reported.
+/// Panics on encoder threads are caught and shown as row errors instead,
+/// so they must not tear down the UI or print over it.
+fn install_panic_hook() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().name() == Some("main") {
+            ratatui::restore();
+            default(info);
+        }
+    }));
+}
+
+fn event_loop(
+    terminal: &mut ratatui::DefaultTerminal,
+    avif_cmd: &Avif,
+    globals: &Globals,
+) -> Result<()> {
     let mut app = App::new(globals);
     // Discover files immediately so the list is visible before the job starts.
-    app.discover(&avif_cmd);
+    app.discover(avif_cmd);
 
     let tick_interval = Duration::from_millis(50); // ~20 fps
-    let mut last_tick = Instant::now();
-
     loop {
         app.poll_events();
+        if app.quit_pending && app.job_status != JobStatus::Stopping {
+            return Ok(());
+        }
         terminal.draw(|f| ui::draw(f, &app))?;
 
-        let timeout = tick_interval
-            .checked_sub(last_tick.elapsed())
-            .unwrap_or(Duration::ZERO);
-
-        if event::poll(timeout)? {
+        if event::poll(tick_interval)? {
             if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press {
-                    handle_key(&mut app, &avif_cmd, key.code);
+                if key.kind == KeyEventKind::Press && handle_key(&mut app, avif_cmd, key.code) {
+                    return Ok(());
                 }
             }
-        }
-
-        if last_tick.elapsed() >= tick_interval {
-            last_tick = Instant::now();
         }
     }
 }
 
-fn handle_key(app: &mut App, avif_cmd: &Avif, code: KeyCode) {
-    // `q` / Esc always quits (unless settings popup is open, where Esc closes it).
+/// Handles one key press. Returns true when the app should quit now.
+fn handle_key(app: &mut App, avif_cmd: &Avif, code: KeyCode) -> bool {
     match code {
         KeyCode::Esc if app.settings_open => {
             app.settings_open = false;
-            return;
+            return false;
         }
+        // While encoding, the first `q` stops and quits once in-flight files
+        // finish (so no half-written output is left); a second `q` forces it.
         KeyCode::Char('q') => {
-            let _ = disable_raw_mode();
-            let _ = execute!(std::io::stdout(), LeaveAlternateScreen, DisableMouseCapture);
-            std::process::exit(0);
+            if app.quit_pending
+                || !matches!(app.job_status, JobStatus::Running | JobStatus::Stopping)
+            {
+                return true;
+            }
+            app.stop_pipeline();
+            app.quit_pending = true;
+            return false;
         }
         _ => {}
     }
@@ -635,7 +646,7 @@ fn handle_key(app: &mut App, avif_cmd: &Avif, code: KeyCode) {
     // Settings popup is open — all keys go to the settings handler.
     if app.settings_open {
         handle_settings_keys(app, avif_cmd, code);
-        return;
+        return false;
     }
 
     // Normal navigation.
@@ -652,11 +663,9 @@ fn handle_key(app: &mut App, avif_cmd: &Avif, code: KeyCode) {
             if next_tab == Tab::Inspect {
                 if let Some(row) = app.rows.get(app.cursor) {
                     let path = match &row.state {
-                        RowState::Done { output_path, .. }
-                            if !output_path.as_os_str().is_empty() =>
-                        {
-                            output_path.clone()
-                        }
+                        RowState::Done {
+                            output: Some(out), ..
+                        } => out.clone(),
                         _ => row.path.clone(),
                     };
                     app.inspect.load(path);
@@ -665,7 +674,7 @@ fn handle_key(app: &mut App, avif_cmd: &Avif, code: KeyCode) {
         }
         // `s` or `?`: open settings popup (Convert only).
         KeyCode::Char('s') | KeyCode::Char('?') if app.tab == Tab::Convert => {
-            if app.job_status != JobStatus::Running {
+            if app.is_idle() {
                 app.settings_open = true;
             }
         }
@@ -690,7 +699,7 @@ fn handle_key(app: &mut App, avif_cmd: &Avif, code: KeyCode) {
             app.cursor = app.cursor.saturating_sub(1);
         }
         // Space: toggle skip flag (only when idle/done).
-        KeyCode::Char(' ') if app.job_status != JobStatus::Running => {
+        KeyCode::Char(' ') if app.is_idle() => {
             if let Some(row) = app.rows.get_mut(app.cursor) {
                 if matches!(row.state, RowState::Queued) {
                     row.skipped = !row.skipped;
@@ -698,9 +707,7 @@ fn handle_key(app: &mut App, avif_cmd: &Avif, code: KeyCode) {
             }
         }
         // Start / re-run.
-        KeyCode::Char('r') | KeyCode::Enter
-            if app.tab == Tab::Convert && app.job_status != JobStatus::Running =>
-        {
+        KeyCode::Char('r') | KeyCode::Enter if app.tab == Tab::Convert && app.is_idle() => {
             app.start_pipeline(avif_cmd);
         }
         // Stop.
@@ -713,6 +720,7 @@ fn handle_key(app: &mut App, avif_cmd: &Avif, code: KeyCode) {
         }
         _ => {}
     }
+    false
 }
 
 fn handle_settings_keys(app: &mut App, avif_cmd: &Avif, code: KeyCode) {
@@ -722,7 +730,7 @@ fn handle_settings_keys(app: &mut App, avif_cmd: &Avif, code: KeyCode) {
         KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('+') => app.settings_increment(),
         KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('-') => app.settings_decrement(),
         // Enter / r from inside the popup also starts the job and closes the popup.
-        KeyCode::Char('r') | KeyCode::Enter if app.job_status != JobStatus::Running => {
+        KeyCode::Char('r') | KeyCode::Enter if app.is_idle() => {
             app.settings_open = false;
             app.start_pipeline(avif_cmd);
         }

@@ -1,48 +1,47 @@
-use std::path::PathBuf;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use color_eyre::eyre::Result;
-use threadpool::ThreadPool;
+use color_eyre::eyre::{bail, eyre, Result};
 
+use crate::cli::ThreadNice;
+use crate::image_file::ImageFile;
 use crate::name_fun::Name;
-use crate::utils::{calculate_tread_count, parse_files, sys_threads};
+use crate::utils::sys_threads;
 
 #[cfg(feature = "ssim")]
 use crate::ssim::{calculate_psnr, calculate_ssim_and_diff};
 
-/// Events emitted by the encoding pipeline to any consumer (TUI or CLI printer).
+/// Events emitted by the encoding pipeline. Every per-file event carries the
+/// source path, which is the file's identity (file names are not unique).
 #[derive(Debug, Clone)]
 pub enum ConvEvent {
-    /// Emitted once right after file discovery — before any encoding begins.
-    /// Consumers should use this to pre-populate a file list (all as Queued).
-    FileList { files: Vec<(String, u64)> },
-    /// Emitted once before any work starts, carrying the total file count.
-    Started { total: usize },
-    /// Emitted on the worker thread the moment a file begins encoding.
-    FileBegin { name: String },
-    /// Emitted when a single file finishes encoding successfully.
-    FileDone {
-        name: String,
-        /// The filename (basename) of the created AVIF.
-        output_name: String,
-        /// Full path to the created AVIF (empty PathBuf in benchmark mode).
-        output_path: std::path::PathBuf,
+    /// A worker picked up this file.
+    Begin {
+        path: PathBuf,
+    },
+    /// The file was encoded (and saved, unless in benchmark mode).
+    Done {
+        path: PathBuf,
+        /// Where the AVIF was written; `None` in benchmark mode.
+        output: Option<PathBuf>,
         orig_size: u64,
         enc_size: u64,
         elapsed: Duration,
         ssim: Option<f64>,
         psnr: Option<f64>,
     },
-    /// Emitted when a single file fails.
-    FileError { name: String, error: String },
-    /// Emitted once when all threads have finished.
-    Complete {
-        #[allow(dead_code)]
-        successful: usize,
-        total_orig: u64,
-        total_enc: u64,
+    Error {
+        path: PathBuf,
+        error: String,
+    },
+    /// All workers stopped. `cancelled` is true if the run was stopped early.
+    Finished {
         elapsed: Duration,
+        cancelled: bool,
     },
 }
 
@@ -52,171 +51,153 @@ pub struct EncodeOpts {
     pub quality: u8,
     pub speed: u8,
     pub bit_depth: u8,
+    /// 0 = all available cores.
     pub threads: usize,
     pub name_type: Name,
     pub keep: bool,
     pub remove_alpha: bool,
     pub benchmark: bool,
     pub output_file: Option<PathBuf>,
-    pub depth: Option<usize>,
-    pub priority: crate::cli::ThreadNice,
-    pub quiet: bool,
-    /// Cancellation flag: set to true to stop submitting new files.
-    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub priority: ThreadNice,
+    /// When set, no new file is started. Files already encoding finish.
+    pub cancel: Arc<AtomicBool>,
     #[cfg(feature = "ssim")]
     pub ssim: bool,
-    #[cfg(feature = "ssim")]
-    #[allow(dead_code)]
-    pub ssim_save: bool,
     #[cfg(feature = "ssim")]
     pub window_size: u8,
 }
 
-/// Run an encode pipeline over a set of paths, streaming [`ConvEvent`]s over `tx`.
-///
-/// This blocks until all worker threads finish; events are delivered asynchronously
-/// as files complete rather than all at the end.
-pub fn run_pipeline(paths: &[PathBuf], opts: EncodeOpts, tx: Sender<ConvEvent>) -> Result<()> {
-    let mut files = parse_files(paths, opts.depth);
-
-    if files.is_empty() {
-        let _ = tx.send(ConvEvent::Started { total: 0 });
-        let _ = tx.send(ConvEvent::Complete {
-            successful: 0,
-            total_orig: 0,
-            total_enc: 0,
-            elapsed: Duration::ZERO,
-        });
-        return Ok(());
-    }
-
-    files.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
-    let total = files.len();
-
-    // Emit the full file list so consumers can pre-populate their UI.
-    let _ = tx.send(ConvEvent::FileList {
-        files: files
-            .iter()
-            .map(|f| (f.metadata.filename.clone(), f.metadata.size))
-            .collect(),
-    });
-
-    let _ = tx.send(ConvEvent::Started { total });
-
-    let job_num = calculate_tread_count(opts.threads, total);
-    let pool = ThreadPool::with_name("Encoder Thread".to_string(), job_num.spawn_threads);
-    let start = Instant::now();
-
-    for item in files {
-        let tx = tx.clone();
-        let opts = opts.clone();
-        let file_threads = if total == 1 {
-            sys_threads(opts.threads)
-        } else {
-            job_num.task_threads
-        };
-
-        // Stop submitting new files if cancellation was requested.
-        if opts.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            break;
+impl EncodeOpts {
+    /// Options from the global command-line flags: saves files, no metrics.
+    pub fn from_globals(globals: &crate::cli::Args) -> Self {
+        EncodeOpts {
+            quality: globals.quality,
+            speed: globals.speed,
+            bit_depth: globals.bit_depth,
+            threads: globals.threads,
+            name_type: globals.name_type,
+            keep: globals.keep,
+            remove_alpha: globals.remove_alpha,
+            benchmark: false,
+            output_file: None,
+            priority: globals.priority,
+            cancel: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "ssim")]
+            ssim: false,
+            #[cfg(feature = "ssim")]
+            window_size: 8,
         }
-
-        pool.execute(move || {
-            crate::cli::Args::set_encoder_priority_internal(opts.priority);
-            let orig_size = item.metadata.size;
-            let name = item.metadata.filename.clone();
-            let enc_start = Instant::now();
-            let mut item = item;
-
-            // Signal to the UI that this file has moved from Queued → Encoding.
-            let _ = tx.send(ConvEvent::FileBegin { name: name.clone() });
-
-            let result = item.convert_to_avif_stored(
-                opts.quality,
-                opts.speed,
-                file_threads,
-                opts.bit_depth,
-                opts.remove_alpha,
-                None,
-            );
-
-            match result {
-                Err(e) => {
-                    let _ = tx.send(ConvEvent::FileError {
-                        name,
-                        error: e.to_string(),
-                    });
-                }
-                Ok(enc_size) => {
-                    #[cfg(feature = "ssim")]
-                    let (ssim_val, psnr_val) = if opts.ssim {
-                        let original = &item.bitmap.clone();
-                        let encoded_bmp = item.get_avif_bitmap();
-                        let (s, _diff) = calculate_ssim_and_diff(
-                            original,
-                            &encoded_bmp,
-                            opts.quiet,
-                            opts.window_size,
-                        );
-                        let p = calculate_psnr(original, &encoded_bmp);
-                        (Some(s), Some(p))
-                    } else {
-                        (None, None)
-                    };
-
-                    #[cfg(not(feature = "ssim"))]
-                    let (ssim_val, psnr_val): (Option<f64>, Option<f64>) = (None, None);
-
-                    if !opts.benchmark {
-                        match item.save_avif(opts.output_file.clone(), opts.name_type, opts.keep) {
-                            Err(e) => {
-                                let _ = tx.send(ConvEvent::FileError {
-                                    name,
-                                    error: e.to_string(),
-                                });
-                            }
-                            Ok(out_path) => {
-                                let output_name = out_path
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_default();
-                                let _ = tx.send(ConvEvent::FileDone {
-                                    name,
-                                    output_name,
-                                    output_path: out_path,
-                                    orig_size,
-                                    enc_size,
-                                    elapsed: enc_start.elapsed(),
-                                    ssim: ssim_val,
-                                    psnr: psnr_val,
-                                });
-                            }
-                        }
-                    } else {
-                        let _ = tx.send(ConvEvent::FileDone {
-                            name,
-                            output_name: String::new(),
-                            output_path: std::path::PathBuf::new(),
-                            orig_size,
-                            enc_size,
-                            elapsed: enc_start.elapsed(),
-                            ssim: ssim_val,
-                            psnr: psnr_val,
-                        });
-                    }
-                }
-            }
-        });
     }
 
-    pool.join();
+    /// Rejects option combinations that would lose data, such as several
+    /// inputs all written to the same output file.
+    pub fn validate(&self, file_count: usize) -> Result<()> {
+        if let Some(out) = &self.output_file {
+            if file_count > 1 && !out.is_dir() {
+                bail!(
+                    "--output-file {} is not a directory, but there are {file_count} inputs",
+                    out.display()
+                );
+            }
+        }
+        Ok(())
+    }
+}
 
-    let _ = tx.send(ConvEvent::Complete {
-        successful: 0,
-        total_orig: 0,
-        total_enc: 0,
-        elapsed: start.elapsed(),
+/// Encode `files`, streaming [`ConvEvent`]s over `tx`. Blocks until done.
+///
+/// Files are processed by `min(cores, files)` workers; each encode gets an
+/// equal share of the cores for rav1e's own tile threads.
+pub fn run_pipeline(files: Vec<PathBuf>, opts: EncodeOpts, tx: Sender<ConvEvent>) {
+    let start = Instant::now();
+    let cores = sys_threads(opts.threads);
+    let workers = cores.min(files.len()).max(1);
+    let threads_per_file = (cores / workers).max(1);
+    let next = AtomicUsize::new(0);
+
+    std::thread::scope(|s| {
+        for i in 0..workers {
+            let (files, opts, tx, next) = (&files, &opts, tx.clone(), &next);
+            std::thread::Builder::new()
+                .name(format!("encoder-{i}"))
+                .spawn_scoped(s, move || {
+                    crate::cli::Args::set_encoder_priority_internal(opts.priority);
+                    loop {
+                        if opts.cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let Some(path) = files.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                            break;
+                        };
+                        let _ = tx.send(ConvEvent::Begin { path: path.clone() });
+                        let event = catch_unwind(AssertUnwindSafe(|| {
+                            encode_one(path, opts, threads_per_file)
+                        }))
+                        .unwrap_or_else(|panic| {
+                            Err(eyre!("encoder panicked: {}", panic_msg(&panic)))
+                        })
+                        .unwrap_or_else(|e| ConvEvent::Error {
+                            path: path.clone(),
+                            error: e.to_string(),
+                        });
+                        let _ = tx.send(event);
+                    }
+                })
+                .expect("failed to spawn encoder thread");
+        }
     });
 
-    Ok(())
+    let _ = tx.send(ConvEvent::Finished {
+        elapsed: start.elapsed(),
+        cancelled: opts.cancel.load(Ordering::Relaxed),
+    });
+}
+
+fn encode_one(path: &Path, opts: &EncodeOpts, threads: usize) -> Result<ConvEvent> {
+    let started = Instant::now();
+    let mut image = ImageFile::new_from_path(path)?;
+    let orig_size = image.metadata.size;
+
+    let enc_size = image.convert_to_avif_stored(
+        opts.quality,
+        opts.speed,
+        threads,
+        opts.bit_depth,
+        opts.remove_alpha,
+    )?;
+
+    #[cfg(feature = "ssim")]
+    let (ssim, psnr) = if opts.ssim {
+        let encoded = image.get_avif_bitmap()?;
+        let (s, _diff) = calculate_ssim_and_diff(&image.bitmap, &encoded, true, opts.window_size);
+        (Some(s), Some(calculate_psnr(&image.bitmap, &encoded)))
+    } else {
+        (None, None)
+    };
+    #[cfg(not(feature = "ssim"))]
+    let (ssim, psnr) = (None, None);
+
+    let output = if opts.benchmark {
+        None
+    } else {
+        Some(image.save_avif(opts.output_file.clone(), opts.name_type, opts.keep)?)
+    };
+
+    Ok(ConvEvent::Done {
+        path: path.to_path_buf(),
+        output,
+        orig_size,
+        enc_size,
+        elapsed: started.elapsed(),
+        ssim,
+        psnr,
+    })
+}
+
+fn panic_msg(panic: &Box<dyn std::any::Any + Send>) -> &str {
+    panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("unknown panic")
 }

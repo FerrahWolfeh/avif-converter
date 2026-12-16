@@ -100,6 +100,11 @@ impl Args {
 
     /// Sets the calling thread's scheduler priority — called per worker thread.
     pub fn set_encoder_priority_internal(thread_level: ThreadNice) {
+        // Crossplatform 55 maps to nice -3, which needs privileges on Linux and
+        // always failed. "Default" means: leave the inherited priority alone.
+        if thread_level == ThreadNice::Default {
+            return;
+        }
         let thread_response = ThreadPriorityValue::try_from(thread_level as u8).unwrap();
         if set_current_thread_priority(ThreadPriority::Crossplatform(thread_response)).is_ok() {
             debug!("Thread priority set to {thread_response:?}");

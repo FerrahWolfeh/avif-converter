@@ -50,7 +50,7 @@ impl Encoder {
             quantizer: quality_to_quantizer(80.),
             alpha_quantizer: quality_to_quantizer(80.),
             speed: 5,
-            threads: num_cpus::get(),
+            threads: crate::utils::sys_threads(0),
             bit_depth: 10,
             exif: vec![],
         }
