@@ -3,6 +3,8 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
+use std::time::Duration;
 
 use bytesize::ByteSize;
 use color_eyre::eyre::Result;
@@ -13,6 +15,10 @@ use egui::{
 use image::RgbaImage;
 
 use super::{Loaded, Side};
+use crate::core::preview::{FullUpdate, LivePreview};
+
+/// How often a live encode is pulled into the window.
+const LIVE_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Largest texture side used; bigger images are split into tiles.
 const MAX_TILE: usize = 4096;
@@ -51,6 +57,8 @@ pub(super) struct Compare {
     score: Score,
     /// Where the canvas was last drawn.
     canvas: Rect,
+    /// The encoded side is an encode in progress.
+    live: Option<Arc<LivePreview>>,
 }
 
 /// An image, kept on the CPU for readouts and the difference.
@@ -102,6 +110,32 @@ impl Tiles {
         Tiles(tiles)
     }
 
+    /// Re-uploads the part of each tile that `update` covers, from `image`.
+    fn update(&mut self, image: &RgbaImage, update: &FullUpdate) {
+        let changed = Rect::from_min_size(
+            pos2(update.x as f32, update.y as f32),
+            vec2(update.width as f32, update.height as f32),
+        );
+        for (at, texture) in &mut self.0 {
+            let part = at.intersect(changed);
+            if !part.is_positive() {
+                continue;
+            }
+            let (x, y) = (part.min.x as usize, part.min.y as usize);
+            let (w, h) = (part.width() as usize, part.height() as usize);
+            let mut rgba = Vec::with_capacity(w * h * 4);
+            for row in y..y + h {
+                let start = (row * image.width() as usize + x) * 4;
+                rgba.extend_from_slice(&image.as_raw()[start..start + w * 4]);
+            }
+            texture.set_partial(
+                [x - at.min.x as usize, y - at.min.y as usize],
+                ColorImage::from_rgba_unmultiplied([w, h], &rgba),
+                PIXELS,
+            );
+        }
+    }
+
     /// Draws the tiles with the image's top-left at `origin`.
     fn paint(&self, painter: &Painter, origin: Pos2, zoom: f32) {
         let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
@@ -144,6 +178,7 @@ impl Compare {
             dragging_split: false,
             score: Score::None,
             canvas: Rect::NOTHING,
+            live: loaded.live,
         }
     }
 
@@ -153,6 +188,7 @@ impl Compare {
     }
 
     pub(super) fn ui(&mut self, ui: &mut egui::Ui) {
+        self.pull_live(ui.ctx());
         self.keys(ui.ctx());
         self.poll_score();
         egui::Panel::top("controls").show(ui, |ui| self.controls(ui));
@@ -160,6 +196,23 @@ impl Compare {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(Color32::from_gray(18)))
             .show(ui, |ui| self.canvas(ui));
+    }
+
+    /// Brings in what the encoder changed since the last frame.
+    fn pull_live(&mut self, ctx: &egui::Context) {
+        let Some(live) = &self.live else { return };
+        if let Some(update) = live.take_full_update() {
+            let image = &mut self.encoded.side.image;
+            let width = image.width() as usize;
+            let raw: &mut [u8] = image;
+            for (row, src) in update.rgba.chunks_exact(update.width * 4).enumerate() {
+                let start = ((update.y + row) * width + update.x) * 4;
+                raw[start..start + src.len()].copy_from_slice(src);
+            }
+            self.encoded.tiles.update(&self.encoded.side.image, &update);
+            self.difference = None;
+        }
+        ctx.request_repaint_after(LIVE_INTERVAL);
     }
 
     fn keys(&mut self, ctx: &egui::Context) {
@@ -207,6 +260,8 @@ impl Compare {
             }
             ui.separator();
             match &self.score {
+                // Nothing to score until the encode is saved.
+                _ if self.live.is_some() => {}
                 Score::None => {
                     if ui.button("SSIMULACRA 2").clicked() {
                         self.start_score();
@@ -227,7 +282,10 @@ impl Compare {
     }
 
     fn status(&self, ui: &mut egui::Ui) {
-        let describe = |s: &Side| format!("{} ({})", s.name, ByteSize(s.file_size));
+        let describe = |s: &Side| match s.file_size {
+            0 => s.name.clone(),
+            size => format!("{} ({})", s.name, ByteSize(size)),
+        };
         let size = self.size();
         let pixel = ui
             .ctx()
@@ -574,6 +632,7 @@ mod tests {
                 Loaded {
                     original: side(a.clone()),
                     encoded: side(b.clone()),
+                    live: None,
                 },
             ))
         });
@@ -676,5 +735,55 @@ mod tests {
         assert_eq!(d([0, 0, 0, 0], [200, 9, 9, 0], 4.0), [0, 0, 0, 255]);
         assert_eq!(d([0, 0, 0, 0], [0, 0, 0, 10], 2.0), [20, 20, 20, 255]);
         assert_eq!(d([0, 0, 0, 255], [255, 0, 0, 255], 8.0), [255, 0, 0, 255]);
+    }
+
+    /// A live encode shows up in the window as the encoder goes, and ends
+    /// up as the file decodes.
+    #[test]
+    fn follows_a_live_encode() {
+        use avif_converter::encoders::avif::encode::Encoder;
+        let (w, h) = (2500usize, 300usize);
+        let pixels: Vec<_> = (0..w * h)
+            .map(|i| rgb::RGB8::new((i % w) as u8, (i / w) as u8, 99))
+            .collect();
+        let live = Arc::new(LivePreview::default());
+        assert!(live.watch_full().is_none());
+        let ctx = egui::Context::default();
+        let mut c = None;
+        let _ = ctx.run_ui(RawInput::default(), |ui| {
+            let blank = RgbaImage::from_pixel(w as u32, h as u32, image::Rgba([24, 24, 24, 255]));
+            c = Some(Compare::new(
+                ui.ctx(),
+                Loaded {
+                    original: side(blank.clone()),
+                    encoded: side(blank),
+                    live: Some(live.clone()),
+                },
+            ))
+        });
+        let mut c = c.unwrap();
+        let avif = Encoder::new()
+            .with_quality(80.)
+            .with_speed(10)
+            .with_preview(live.clone())
+            .encode_rgb(imgref::Img::new(&pixels[..], w, h))
+            .unwrap()
+            .avif_file;
+        frame(&ctx, &mut c, vec![]);
+        let decoded = crate::decoder::decode_avif(&avif).unwrap().to_rgba8();
+        let worst = c
+            .encoded
+            .side
+            .image
+            .as_raw()
+            .iter()
+            .zip(decoded.as_raw())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap();
+        assert!(worst <= 1, "off by {worst}");
+        // Two tiles, both updated.
+        assert_eq!(c.encoded.tiles.0.len(), 2);
+        assert!(live.take_full_update().is_none());
     }
 }

@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use color_eyre::eyre::{bail, eyre, Result};
 use image::RgbaImage;
 
+use crate::core::preview::LivePreview;
 use crate::image_file::ImageFile;
 use view::Compare;
 
@@ -22,12 +23,17 @@ use view::Compare;
 pub enum Request {
     /// A source and the AVIF made from it.
     Files { original: PathBuf, encoded: PathBuf },
+    /// A source and its encode, as it goes.
+    Live {
+        original: PathBuf,
+        preview: Arc<LivePreview>,
+    },
 }
 
 impl Request {
     fn title(&self) -> String {
         match self {
-            Request::Files { original, .. } => file_name(original),
+            Request::Files { original, .. } | Request::Live { original, .. } => file_name(original),
         }
     }
 }
@@ -50,12 +56,22 @@ pub fn open(request: Request) {
         Viewer {
             requests: Mutex::new(tx),
             ctx: Mutex::new(None),
+            showing: Mutex::new(None),
         }
     });
     let _ = viewer.requests.lock().unwrap().send(request);
     // Wake the window if it is open and idle, so it picks the request up.
     if let Some(ctx) = viewer.ctx.lock().unwrap().as_ref() {
         ctx.request_repaint();
+    }
+}
+
+/// An encode finished: if the window still shows it live, show `next`
+/// (its file) instead.
+pub fn finished(preview: &Arc<LivePreview>, next: Request) {
+    let Some(viewer) = VIEWER.get() else { return };
+    if *viewer.showing.lock().unwrap() == Some(Arc::as_ptr(preview) as usize) {
+        open(next);
     }
 }
 
@@ -68,6 +84,8 @@ struct Viewer {
     requests: Mutex<Sender<Request>>,
     /// The open window's context, to wake it.
     ctx: Mutex<Option<egui::Context>>,
+    /// The live encode the window shows, by address.
+    showing: Mutex<Option<usize>>,
 }
 
 static VIEWER: OnceLock<Viewer> = OnceLock::new();
@@ -90,7 +108,15 @@ fn viewer_thread(rx: Receiver<Request>) {
         }
         if let Some(viewer) = VIEWER.get() {
             *viewer.ctx.lock().unwrap() = None;
+            *viewer.showing.lock().unwrap() = None;
         }
+    }
+}
+
+/// Tells [`finished`] which live encode the window shows.
+fn set_showing(live: Option<&Arc<LivePreview>>) {
+    if let Some(viewer) = VIEWER.get() {
+        *viewer.showing.lock().unwrap() = live.map(|p| Arc::as_ptr(p) as usize);
     }
 }
 
@@ -159,6 +185,7 @@ impl eframe::App for ViewerApp {
             .as_ref()
             .and_then(|rx| rx.try_lock().ok()?.try_iter().last());
         if let Some(request) = newest {
+            set_showing(None);
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
                 "{} — avif-converter",
                 request.title()
@@ -169,6 +196,7 @@ impl eframe::App for ViewerApp {
 
         if let State::Loading { rx, .. } = &self.state {
             if let Ok(loaded) = rx.try_recv() {
+                set_showing(loaded.as_ref().ok().and_then(|l| l.live.as_ref()));
                 self.state = match loaded {
                     Ok(loaded) => State::Ready(Box::new(Compare::new(&ctx, loaded))),
                     Err(e) => State::Failed(format!("{e:#}")),
@@ -207,6 +235,8 @@ impl eframe::App for ViewerApp {
 pub(super) struct Loaded {
     original: Side,
     encoded: Side,
+    /// Where the encoded side's updates come from, while it encodes.
+    live: Option<Arc<LivePreview>>,
 }
 
 pub(super) struct Side {
@@ -218,27 +248,48 @@ pub(super) struct Side {
 
 impl Loaded {
     fn load(request: &Request) -> Result<Loaded> {
-        let Request::Files { original, encoded } = request;
+        let original = match request {
+            Request::Files { original, .. } | Request::Live { original, .. } => original,
+        };
         // The same loader as the encoder, so the pixels line up exactly.
         let mut source = ImageFile::new_from_path(original)?;
         source.load_image_data(false)?;
-        let data = std::fs::read(encoded).map_err(|e| eyre!("{}: {e}", encoded.display()))?;
-        let decoded = crate::decoder::decode_avif(&data)?;
-        let side = |path: &Path, image: RgbaImage, file_size| Side {
-            path: path.to_path_buf(),
-            name: file_name(path),
-            file_size,
-            image,
+        let source = Side {
+            path: original.clone(),
+            name: file_name(original),
+            file_size: source.metadata.size,
+            image: source.bitmap.to_rgba8(),
         };
-        let loaded = Loaded {
-            original: side(original, source.bitmap.to_rgba8(), source.metadata.size),
-            encoded: side(encoded, decoded.to_rgba8(), data.len() as u64),
+        let (encoded, live) = match request {
+            Request::Files { encoded, .. } => {
+                let data =
+                    std::fs::read(encoded).map_err(|e| eyre!("{}: {e}", encoded.display()))?;
+                let side = Side {
+                    path: encoded.clone(),
+                    name: file_name(encoded),
+                    file_size: data.len() as u64,
+                    image: crate::decoder::decode_avif(&data)?.to_rgba8(),
+                };
+                (side, None)
+            }
+            Request::Live { preview, .. } => {
+                let (w, h) = source.image.dimensions();
+                // Before the encoder starts there is nothing yet; it fills in.
+                let image = preview
+                    .watch_full()
+                    .and_then(|(w, h, rgba)| RgbaImage::from_raw(w as u32, h as u32, rgba))
+                    .unwrap_or_else(|| RgbaImage::from_pixel(w, h, image::Rgba([24, 24, 24, 255])));
+                let side = Side {
+                    path: PathBuf::new(),
+                    name: "encoding…".into(),
+                    file_size: 0,
+                    image,
+                };
+                (side, Some(Arc::clone(preview)))
+            }
         };
-        if loaded.original.image.dimensions() != loaded.encoded.image.dimensions() {
-            let (a, b) = (
-                loaded.original.image.dimensions(),
-                loaded.encoded.image.dimensions(),
-            );
+        if source.image.dimensions() != encoded.image.dimensions() {
+            let (a, b) = (source.image.dimensions(), encoded.image.dimensions());
             bail!(
                 "the images differ in size: {}×{} and {}×{}",
                 a.0,
@@ -247,7 +298,11 @@ impl Loaded {
                 b.1
             );
         }
-        Ok(loaded)
+        Ok(Loaded {
+            original: source,
+            encoded,
+            live,
+        })
     }
 }
 

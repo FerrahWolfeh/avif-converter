@@ -522,8 +522,21 @@ impl App {
                     ..
                 } = &row.state
                 {
-                    if matches!(state, RowState::Done { .. }) {
+                    if let RowState::Done { output, .. } = &state {
                         self.preview.last = Some((row.name.clone(), Arc::clone(preview)));
+                        // A window watching this encode moves on to its file.
+                        #[cfg(feature = "viewer")]
+                        if let Some(output) = output.as_ref().filter(|_| row.path.is_file()) {
+                            crate::viewer::finished(
+                                preview,
+                                crate::viewer::Request::Files {
+                                    original: row.path.clone(),
+                                    encoded: output.clone(),
+                                },
+                            );
+                        }
+                        #[cfg(not(feature = "viewer"))]
+                        let _ = output;
                     }
                 }
                 row.state = state;
@@ -581,7 +594,17 @@ impl App {
                 Some("Nothing to compare: benchmark mode saves no AVIF".into())
             }
             RowState::Done { .. } => Some(format!("{} was removed (keep is off)", row.name)),
-            _ => Some("Compare: pick a file that is done".into()),
+            RowState::Encoding {
+                preview: Some(preview),
+                ..
+            } => {
+                crate::viewer::open(crate::viewer::Request::Live {
+                    original: row.path.clone(),
+                    preview: Arc::clone(preview),
+                });
+                None
+            }
+            _ => Some("Compare: pick a file that is encoding or done".into()),
         };
     }
 
