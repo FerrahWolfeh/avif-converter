@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use color_eyre::eyre::Result;
@@ -24,6 +26,28 @@ pub struct EncodedImage {
     pub _alpha_byte_size: usize,
 }
 
+/// rav1e's superblock size for our configuration (no 128×128 superblocks).
+const SUPERBLOCK: usize = 64;
+
+/// Superblocks coded so far, out of the total for one image (colour plus
+/// alpha). Shared with the UI; the counter itself is bumped inside rav1e.
+#[derive(Debug, Default)]
+pub struct EncodeProgress {
+    done: Arc<AtomicUsize>,
+    total: AtomicUsize,
+}
+
+impl EncodeProgress {
+    /// `(done, total)`. `total` is 0 until the image is loaded; `done ==
+    /// total` while rav1e runs its filters and the file is packaged.
+    pub fn get(&self) -> (usize, usize) {
+        (
+            self.done.load(Ordering::Relaxed),
+            self.total.load(Ordering::Relaxed),
+        )
+    }
+}
+
 /// Encoder config builder
 #[derive(Debug, Clone)]
 pub struct Encoder {
@@ -39,6 +63,7 @@ pub struct Encoder {
     bit_depth: u8,
     /// Exif data
     exif: Vec<u8>,
+    progress: Option<Arc<EncodeProgress>>,
 }
 
 /// Builder methods
@@ -53,6 +78,7 @@ impl Encoder {
             threads: crate::utils::sys_threads(0),
             bit_depth: 10,
             exif: vec![],
+            progress: None,
         }
     }
 
@@ -111,6 +137,11 @@ impl Encoder {
     #[inline(always)]
     #[track_caller]
     #[must_use]
+    pub fn with_progress(mut self, progress: Arc<EncodeProgress>) -> Self {
+        self.progress = Some(progress);
+        self
+    }
+
     pub fn with_exif_data(mut self, exif: Vec<u8>) -> Self {
         assert!(!exif.is_empty());
         self.exif = exif;
@@ -251,6 +282,14 @@ impl Encoder {
         let threads = self.threads;
         trace!("Initializing encoder with {threads} threads.");
 
+        // Set the total up front so the bar doesn't fall back when alpha starts.
+        let progress = self.progress.as_ref().map(|p| {
+            let superblocks = width.div_ceil(SUPERBLOCK) * height.div_ceil(SUPERBLOCK);
+            let encodes = if alpha.is_some() { 2 } else { 1 };
+            p.total.store(superblocks * encodes, Ordering::Relaxed);
+            Arc::clone(&p.done)
+        });
+
         trace!("Encoding color channel");
 
         let color = encode_to_av1::<P>(
@@ -263,6 +302,7 @@ impl Encoder {
                 threads,
                 chroma_sampling: ChromaSampling::Cs444,
                 color_description,
+                progress: progress.clone(),
             },
             move |frame| init_frame_color(width, height, planes, frame),
         );
@@ -279,6 +319,7 @@ impl Encoder {
                     threads,
                     chroma_sampling: ChromaSampling::Cs400,
                     color_description: None,
+                    progress,
                 },
                 |frame| init_frame_alpha_pix(width, height, alpha, frame),
             )
@@ -516,6 +557,7 @@ struct Av1EncodeConfig {
     pub threads: usize,
     pub chroma_sampling: ChromaSampling,
     pub color_description: Option<ColorDescription>,
+    pub progress: Option<Arc<AtomicUsize>>,
 }
 
 fn rav1e_config(p: &Av1EncodeConfig) -> Config {
@@ -556,6 +598,7 @@ fn rav1e_config(p: &Av1EncodeConfig) -> Config {
         film_grain_params: None,
         level_idx: None,
         speed_settings,
+        progress: p.progress.clone(),
     });
     cfg.with_threads(p.threads)
 }
@@ -637,4 +680,56 @@ fn encode_to_av1<P: Pixel>(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The superblock count we compute must match the ticks rav1e makes,
+    /// or the progress bar would stop short or overshoot.
+    #[test]
+    fn progress_counts_every_superblock() {
+        check_progress(&[6, 10]);
+    }
+
+    /// Slowest preset, separately: rav1e is generic over the pixel type, so
+    /// its code is compiled with our (unoptimised) dev profile.
+    /// Run with `cargo test --release -- --ignored`.
+    #[test]
+    #[ignore]
+    fn progress_counts_every_superblock_slowest_preset() {
+        check_progress(&[1]);
+    }
+
+    fn check_progress(speeds: &[u8]) {
+        // Odd size: partial superblocks at the edges; 8 threads: several tiles.
+        let (w, h): (usize, usize) = (520, 330);
+        let sbs = w.div_ceil(64) * h.div_ceil(64);
+        let rgba: Vec<RGBA<u8>> = (0..w * h)
+            .map(|i| RGBA::new((i % 251) as u8, (i % 239) as u8, 90, (i % 256) as u8))
+            .collect();
+        let rgb: Vec<RGB<u8>> = rgba.iter().map(|p| p.rgb()).collect();
+        for &speed in speeds {
+            let encoder = || Encoder::new().with_speed(speed).with_num_threads(8);
+
+            let progress = Arc::new(EncodeProgress::default());
+            encoder()
+                .with_progress(Arc::clone(&progress))
+                .encode_rgb(Img::new(&rgb[..], w, h))
+                .unwrap();
+            assert_eq!(progress.get(), (sbs, sbs), "colour only, speed {speed}");
+
+            let progress = Arc::new(EncodeProgress::default());
+            encoder()
+                .with_progress(Arc::clone(&progress))
+                .encode_rgba(Img::new(&rgba[..], w, h))
+                .unwrap();
+            assert_eq!(
+                progress.get(),
+                (2 * sbs, 2 * sbs),
+                "colour + alpha, speed {speed}"
+            );
+        }
+    }
 }

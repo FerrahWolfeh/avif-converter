@@ -1234,7 +1234,6 @@ dependencies = [
  "num-traits",
  "png",
  "ravif",
- "rgb",
  "zune-core",
  "zune-jpeg",
 ]

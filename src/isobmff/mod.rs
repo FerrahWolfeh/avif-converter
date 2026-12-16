@@ -785,7 +785,8 @@ mod tests {
         .save(&png)
         .unwrap();
         let mut file = ImageFile::new_from_path(&png).unwrap();
-        file.convert_to_avif_stored(60, 10, 1, 10, false).unwrap();
+        file.convert_to_avif_stored(60, 10, 1, 10, false, None)
+            .unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         file.encoded_data.clone()
     }

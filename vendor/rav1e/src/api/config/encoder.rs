@@ -114,6 +114,11 @@ pub struct EncoderConfig {
 
   /// Settings which affect the encoding speed vs. quality trade-off.
   pub speed_settings: SpeedSettings,
+
+  /// avif-converter: incremented once per encoded superblock (64×64), from
+  /// every tile thread, so callers can show progress within a frame.
+  #[serde(skip)]
+  pub progress: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 /// Default preset for `EncoderConfig`: it is a balance between quality and
@@ -171,6 +176,7 @@ impl EncoderConfig {
       tile_rows: 0,
       tiles: 0,
       speed_settings: SpeedSettings::from_preset(speed),
+      progress: None,
     }
   }
 

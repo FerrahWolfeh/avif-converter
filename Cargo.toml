@@ -31,7 +31,6 @@ image = { version = "0.25.9", default-features = false, features = [
     "bmp",
     "avif-native",
     "nasm",
-    "avif",
 ] }
 rav1e = { version = "0.8.1", default-features = false, features = [
     "threading",

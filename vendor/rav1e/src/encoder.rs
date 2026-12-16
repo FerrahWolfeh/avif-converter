@@ -3580,6 +3580,10 @@ fn encode_tile<'a, T: Pixel>(
           );
         }
       }
+      // avif-converter: progress reporting, one tick per coded superblock.
+      if let Some(progress) = &fi.config.progress {
+        progress.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+      }
     }
   }
 

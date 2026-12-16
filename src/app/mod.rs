@@ -117,6 +117,7 @@ pub enum RowState {
     Queued,
     Encoding {
         since: Instant,
+        progress: Arc<crate::encoders::avif::encode::EncodeProgress>,
     },
     Done {
         orig: u64,
@@ -455,10 +456,11 @@ impl App {
 
         while let Ok(event) = rx.try_recv() {
             let (path, state) = match event {
-                ConvEvent::Begin { path } => (
+                ConvEvent::Begin { path, progress } => (
                     path,
                     RowState::Encoding {
                         since: Instant::now(),
+                        progress,
                     },
                 ),
                 ConvEvent::Done {

@@ -1,7 +1,8 @@
-use crate::encoders::avif::encode::Encoder;
+use crate::encoders::avif::encode::{EncodeProgress, Encoder};
 use color_eyre::eyre::{bail, Result};
 use image::{imageops::overlay, DynamicImage, ImageBuffer, ImageFormat, ImageReader as Reader};
 use log::debug;
+use std::sync::Arc;
 use std::{
     fs::{self, File},
     io::{BufReader, Cursor, Read, Seek},
@@ -173,6 +174,7 @@ impl ImageFile {
         threads: usize,
         depth: u8,
         remove_alpha: bool,
+        progress: Option<Arc<EncodeProgress>>,
     ) -> Result<u64> {
         if !self.is_loaded() {
             self.load_image_data(remove_alpha)?;
@@ -187,6 +189,9 @@ impl ImageFile {
             .with_speed(speed)
             .with_bit_depth(depth);
 
+        if let Some(p) = progress {
+            encoder = encoder.with_progress(p);
+        }
         if !self.exif_data.is_empty() {
             encoder = encoder.with_exif_data(self.exif_data.clone());
         }

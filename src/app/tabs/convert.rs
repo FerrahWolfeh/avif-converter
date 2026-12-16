@@ -143,7 +143,7 @@ fn draw_file_table(f: &mut Frame, area: Rect, app: &App) {
                     .style(row_style)
                 }
 
-                RowState::Encoding { since } => {
+                RowState::Encoding { since, progress } => {
                     let elapsed = since.elapsed();
                     let spin = spinner_char(app.tick);
                     let name = truncate(&row.name, name_w);
@@ -152,10 +152,22 @@ fn draw_file_table(f: &mut Frame, area: Rect, app: &App) {
                     } else {
                         "—".to_string()
                     };
-                    let scan_pos = (app.tick as usize / 2) % 13;
-                    let bar: String = (0..12)
-                        .map(|i| if i == scan_pos % 12 { '▓' } else { '░' })
-                        .collect();
+                    // total is 0 while the image loads; done == total while
+                    // rav1e filters, the file is packaged, saved and scored.
+                    let (done, total) = progress.get();
+                    let (bar, status) = if total == 0 {
+                        let scan_pos = (app.tick as usize / 2) % 12;
+                        let bar = (0..12)
+                            .map(|i| if i == scan_pos { '▓' } else { '░' })
+                            .collect();
+                        (bar, "loading".to_string())
+                    } else if done < total {
+                        let filled = done * 12 / total;
+                        let bar = format!("{}{}", "▓".repeat(filled), "░".repeat(12 - filled));
+                        (bar, format!("{:>3}%", done * 100 / total))
+                    } else {
+                        ("▓".repeat(12), "finishing".to_string())
+                    };
 
                     Row::new(vec![
                         Cell::from(name).style(
@@ -170,7 +182,7 @@ fn draw_file_table(f: &mut Frame, area: Rect, app: &App) {
                         Cell::from(format!("{:.1}s", elapsed.as_secs_f32()))
                             .style(Style::default().fg(Color::DarkGray)),
                         Cell::from(Span::styled(
-                            format!("{spin} encoding"),
+                            format!("{spin} {status}"),
                             Style::default()
                                 .fg(Color::Yellow)
                                 .add_modifier(Modifier::BOLD),

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use color_eyre::eyre::{bail, eyre, Result};
 
 use crate::cli::ThreadNice;
+use crate::encoders::avif::encode::EncodeProgress;
 use crate::image_file::ImageFile;
 use crate::name_fun::Name;
 use crate::utils::sys_threads;
@@ -16,9 +17,10 @@ use crate::utils::sys_threads;
 /// source path, which is the file's identity (file names are not unique).
 #[derive(Debug, Clone)]
 pub enum ConvEvent {
-    /// A worker picked up this file.
+    /// A worker picked up this file. `progress` fills in as it encodes.
     Begin {
         path: PathBuf,
+        progress: Arc<EncodeProgress>,
     },
     /// The file was encoded (and saved, unless in benchmark mode).
     Done {
@@ -122,9 +124,13 @@ pub fn run_pipeline(files: Vec<PathBuf>, opts: EncodeOpts, tx: Sender<ConvEvent>
                         let Some(path) = files.get(next.fetch_add(1, Ordering::Relaxed)) else {
                             break;
                         };
-                        let _ = tx.send(ConvEvent::Begin { path: path.clone() });
+                        let progress = Arc::new(EncodeProgress::default());
+                        let _ = tx.send(ConvEvent::Begin {
+                            path: path.clone(),
+                            progress: Arc::clone(&progress),
+                        });
                         let event = catch_unwind(AssertUnwindSafe(|| {
-                            encode_one(path, opts, threads_per_file)
+                            encode_one(path, opts, threads_per_file, progress)
                         }))
                         .unwrap_or_else(|panic| {
                             Err(eyre!("encoder panicked: {}", panic_msg(&panic)))
@@ -146,7 +152,12 @@ pub fn run_pipeline(files: Vec<PathBuf>, opts: EncodeOpts, tx: Sender<ConvEvent>
     });
 }
 
-fn encode_one(path: &Path, opts: &EncodeOpts, threads: usize) -> Result<ConvEvent> {
+fn encode_one(
+    path: &Path,
+    opts: &EncodeOpts,
+    threads: usize,
+    progress: Arc<EncodeProgress>,
+) -> Result<ConvEvent> {
     let started = Instant::now();
     let mut image = ImageFile::new_from_path(path)?;
     let orig_size = image.metadata.size;
@@ -157,6 +168,7 @@ fn encode_one(path: &Path, opts: &EncodeOpts, threads: usize) -> Result<ConvEven
         threads,
         opts.bit_depth,
         opts.remove_alpha,
+        Some(progress),
     )?;
     let elapsed = started.elapsed();
 

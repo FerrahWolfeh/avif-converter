@@ -343,6 +343,10 @@ default-features = false
 version = "0.3"
 optional = true
 
+# avif-converter: vendored code; keep its warnings out of our builds.
+[lints.rust]
+warnings = "allow"
+
 [lints.clippy]
 comparison_chain = "allow"
 doc_link_with_quotes = "warn"
