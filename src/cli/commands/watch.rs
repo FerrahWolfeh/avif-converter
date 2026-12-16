@@ -6,7 +6,6 @@ use std::time::Duration;
 use bytesize::ByteSize;
 use clap::Args;
 use color_eyre::Result;
-use log::{error, info};
 use notify::event::{AccessKind, AccessMode, ModifyKind, RenameMode};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
@@ -35,7 +34,10 @@ impl RunCmd for Watch {
         let (tx, rx) = mpsc::channel();
         let mut watcher = RecommendedWatcher::new(tx, Config::default())?;
         watcher.watch(&self.path, RecursiveMode::Recursive)?;
-        info!("Watching {:?}", self.path);
+        println!(
+            "Watching {} for new images (Ctrl+C to stop)",
+            self.path.display()
+        );
 
         // Block for the first event, then gather the rest of the burst.
         while let Ok(first) = rx.recv() {
@@ -55,7 +57,7 @@ impl RunCmd for Watch {
 fn collect(event: notify::Result<Event>, batch: &mut BTreeSet<PathBuf>) {
     let event = match event {
         Ok(e) => e,
-        Err(e) => return error!("{e:?}"),
+        Err(e) => return eprintln!("watch: {e}"),
     };
     let path = match event.kind {
         EventKind::Access(AccessKind::Close(AccessMode::Write)) => event.paths.first(),
@@ -89,14 +91,14 @@ fn convert(files: Vec<PathBuf>, encode: &EncodeArgs) {
                 enc_size,
                 elapsed,
                 ..
-            } => info!(
-                "{} {} -> {} ({elapsed:.2?})",
+            } => println!(
+                "  {}  {} -> {}  {elapsed:.2?}",
                 path.display(),
                 ByteSize::b(orig_size),
                 ByteSize::b(enc_size),
             ),
             ConvEvent::Error { path, error } => {
-                error!("Failed to convert {}: {error}", path.display())
+                eprintln!("  x {}: {error}", path.display())
             }
             ConvEvent::Begin { .. } | ConvEvent::Finished { .. } => {}
         }

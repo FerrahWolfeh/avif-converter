@@ -4,7 +4,7 @@ use std::sync::mpsc;
 use bytesize::ByteSize;
 use clap::Args;
 use color_eyre::Result;
-use owo_colors::OwoColorize;
+use owo_colors::{OwoColorize, Stream, Style};
 
 use crate::cli::EncodeArgs;
 use crate::core::pipeline::{run_pipeline, ConvEvent, EncodeOpts};
@@ -187,7 +187,7 @@ impl Convert {
             // No Begin means the encode never started; its error is printed.
             if let Ok(first) = first_rx.recv() {
                 if let Err(e) = viewer::watch(first, next_rx) {
-                    eprintln!("  {} viewer: {e}", "x".red());
+                    eprintln!("  {} viewer: {e}", cross());
                 }
             }
             reporter.join().expect("report thread panicked")
@@ -213,6 +213,11 @@ impl Convert {
             )?;
         }
 
+        let failed = total_files - success;
+        if failed > 0 {
+            // The errors were printed as they came; this sets the exit code.
+            color_eyre::eyre::bail!("{failed} of {total_files} file(s) failed");
+        }
         Ok(())
     }
 }
@@ -251,27 +256,31 @@ fn report(
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 println!(
                     "  {name}  {} -> {}  ({})  {elapsed:.2?}",
-                    ByteSize::b(orig_size).blue().bold(),
-                    ByteSize::b(enc_size).green().bold(),
+                    size_str(orig_size, Style::new().blue().bold()),
+                    size_str(enc_size, Style::new().green().bold()),
                     delta_str(orig_size, enc_size, 1),
                 );
                 if let Some(out) = output {
-                    println!("    -> {}", out.display().cyan());
+                    println!(
+                        "    -> {}",
+                        out.display()
+                            .if_supports_color(Stream::Stdout, |t| t.cyan())
+                    );
                 }
                 if let Some(s) = score {
                     println!("    SSIMULACRA 2: {}", score_str(s));
                 }
             }
             ConvEvent::Error { path, error } => {
-                eprintln!("  {} {}: {error}", "x".red(), path.display());
+                eprintln!("  {} {}: {error}", cross(), path.display());
             }
             ConvEvent::Finished { elapsed, .. } => {
                 if !quiet && total_files > 1 && total_orig > 0 {
                     println!(
                         "\nDone: {success}/{total_files} files in {elapsed:.2?}\n\
                              Original: {}  ->  Encoded: {}  ({}, ~{:.1}x smaller)",
-                        ByteSize::b(total_orig).blue().bold(),
-                        ByteSize::b(total_enc).green().bold(),
+                        size_str(total_orig, Style::new().blue().bold()),
+                        size_str(total_enc, Style::new().green().bold()),
                         delta_str(total_orig, total_enc, 2),
                         total_orig as f64 / total_enc.max(1) as f64,
                     );
@@ -283,23 +292,43 @@ fn report(
     (success, total_orig, total_enc)
 }
 
+// Colours only where the stream is a terminal that takes them, and not
+// under NO_COLOR (FORCE_COLOR turns them back on).
+
+/// A size for stdout, in `style`.
+fn size_str(bytes: u64, style: Style) -> String {
+    ByteSize::b(bytes)
+        .if_supports_color(Stream::Stdout, |t| t.style(style))
+        .to_string()
+}
+
+/// The mark before an error, for stderr.
+fn cross() -> String {
+    "x".if_supports_color(Stream::Stderr, |t| t.red())
+        .to_string()
+}
+
 /// Score coloured by the usual SSIMULACRA 2 bands.
 fn score_str(s: f64) -> String {
-    let text = format!("{s:.2}");
-    match s {
-        s if s >= 85.0 => text.green().to_string(),
-        s if s >= 70.0 => text.yellow().to_string(),
-        _ => text.red().to_string(),
-    }
+    let style = match s {
+        s if s >= 85.0 => Style::new().green(),
+        s if s >= 70.0 => Style::new().yellow(),
+        _ => Style::new().red(),
+    };
+    format!("{s:.2}")
+        .if_supports_color(Stream::Stdout, |t| t.style(style))
+        .to_string()
 }
 
 /// Size change as a coloured percentage: green if smaller, red if larger.
 fn delta_str(orig: u64, enc: u64, decimals: usize) -> String {
     let delta = (enc as f64 / orig.max(1) as f64) * 100. - 100.;
-    let s = format!("{delta:+.decimals$}%");
-    if delta < 0. {
-        s.green().to_string()
+    let style = if delta < 0. {
+        Style::new().green()
     } else {
-        s.red().to_string()
-    }
+        Style::new().red()
+    };
+    format!("{delta:+.decimals$}%")
+        .if_supports_color(Stream::Stdout, |t| t.style(style))
+        .to_string()
 }
