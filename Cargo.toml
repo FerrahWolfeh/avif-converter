@@ -9,21 +9,65 @@ readme = ""
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+[lib]
+name = "avif_converter"
+path = "src/lib.rs"
+
+[[bin]]
+name = "avif-converter"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+# Everything but the encoder: command line, TUI, image loading, scoring.
+cli = [
+    "dep:bytesize",
+    "dep:clap",
+    "dep:env_logger",
+    "dep:hex",
+    "dep:md5",
+    "dep:owo-colors",
+    "dep:rand",
+    "dep:sha2",
+    "dep:image",
+    "dep:notify-rust",
+    "dep:thread-priority",
+    "dep:notify",
+    "dep:blake2",
+    "dep:png",
+    "dep:kamadak-exif",
+    "dep:walkdir",
+    "dep:ratatui",
+    "dep:crossterm",
+    "dep:ssimulacra2",
+    "dep:dav1d",
+]
+
 [dependencies]
-bytesize = "2.3.1"
-clap = { version = "4.5.60", features = ["derive", "cargo"] }
+# The encoder library.
+arrayvec = "0.7.6"
 color-eyre = { version = "0.6.5", default-features = false }
-env_logger = { version = "0.11.9", default-features = false, features = [
-    "auto-color",
-] }
-hex = "0.4.3"
 imgref = "1.12.0"
 log = "0.4.29"
-md5 = { version = "0.8.0", default-features = false }
-owo-colors = "4.2.3"
-rand = "0.10.0"
+loop9 = "0.1.3"
+rav1e = { version = "0.8.1", default-features = false, features = [
+    "threading",
+    "asm",
+] }
 rgb = "0.8.52"
-sha2 = { version = "0.10.9", features = ["asm"] }
+
+# The `cli` feature.
+blake2 = { version = "0.10.6", optional = true }
+bytesize = { version = "2.3.1", optional = true }
+clap = { version = "4.5.60", features = ["derive", "cargo"], optional = true }
+crossterm = { version = "0.29.0", optional = true }
+# Same version as image's avif-native; we decode grids ourselves.
+dav1d = { version = "0.10.3", optional = true }
+env_logger = { version = "0.11.9", default-features = false, features = [
+    "auto-color",
+], optional = true }
+hex = { version = "0.4.3", optional = true }
 image = { version = "0.25.9", default-features = false, features = [
     "png",
     "jpeg",
@@ -31,26 +75,19 @@ image = { version = "0.25.9", default-features = false, features = [
     "bmp",
     "avif-native",
     "nasm",
-] }
-rav1e = { version = "0.8.1", default-features = false, features = [
-    "threading",
-    "asm",
-] }
-thiserror = "2.0.18"
-loop9 = "0.1.3"
-notify-rust = "4.12.0"
-thread-priority = "3.0.0"
-notify = "8.2.0"
-blake2 = { version = "0.10.6" }
-arrayvec = "0.7.6"
-png = "0.18.1"
-kamadak-exif = "0.6.1"
-walkdir = "2.5.0"
-ratatui = { version = "0.29.0", features = ["crossterm"] }
-crossterm = "0.29.0"
-ssimulacra2 = "0.5.1"
-# Same version as image's avif-native; we decode grids ourselves.
-dav1d = "0.10.3"
+], optional = true }
+kamadak-exif = { version = "0.6.1", optional = true }
+md5 = { version = "0.8.0", default-features = false, optional = true }
+notify = { version = "8.2.0", optional = true }
+notify-rust = { version = "4.12.0", optional = true }
+owo-colors = { version = "4.2.3", optional = true }
+png = { version = "0.18.1", optional = true }
+rand = { version = "0.10.0", optional = true }
+ratatui = { version = "0.29.0", features = ["crossterm"], optional = true }
+sha2 = { version = "0.10.9", features = ["asm"], optional = true }
+ssimulacra2 = { version = "0.5.1", optional = true }
+thread-priority = { version = "3.0.0", optional = true }
+walkdir = { version = "2.5.0", optional = true }
 
 [profile.release]
 lto = false

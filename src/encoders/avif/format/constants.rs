@@ -83,3 +83,54 @@ pub enum MatrixCoefficients {
     /// ITU-R BT2020 constant luminance system
     Bt2020Cl = 10,
 }
+
+// Reading the codes back, for the ISO BMFF parser.
+
+impl TryFrom<u16> for ColorPrimaries {
+    type Error = ();
+    fn try_from(v: u16) -> Result<Self, ()> {
+        Ok(match v {
+            1 => Self::Bt709,
+            2 => Self::Unspecified,
+            6 => Self::Bt601,
+            9 => Self::Bt2020,
+            11 => Self::DciP3,
+            12 => Self::DisplayP3,
+            _ => return Err(()),
+        })
+    }
+}
+
+impl TryFrom<u16> for TransferCharacteristics {
+    type Error = ();
+    fn try_from(v: u16) -> Result<Self, ()> {
+        Ok(match v {
+            1 => Self::Bt709,
+            2 => Self::Unspecified,
+            6 => Self::Bt601,
+            8 => Self::Linear,
+            13 => Self::Srgb,
+            14 => Self::Bt2020_10,
+            15 => Self::Bt2020_12,
+            16 => Self::Smpte2084,
+            18 => Self::Hlg,
+            _ => return Err(()),
+        })
+    }
+}
+
+impl TryFrom<u16> for MatrixCoefficients {
+    type Error = ();
+    fn try_from(v: u16) -> Result<Self, ()> {
+        Ok(match v {
+            0 => Self::Rgb,
+            1 => Self::Bt709,
+            2 => Self::Unspecified,
+            6 => Self::Bt601,
+            8 => Self::Ycgco,
+            9 => Self::Bt2020Ncl,
+            10 => Self::Bt2020Cl,
+            _ => return Err(()),
+        })
+    }
+}

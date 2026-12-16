@@ -1,7 +1,9 @@
 use crate::encoders::avif::encode::Encoder;
 use color_eyre::eyre::{bail, Result};
 use image::{imageops::overlay, DynamicImage, ImageBuffer, ImageFormat, ImageReader as Reader};
+use imgref::Img;
 use log::debug;
+use rgb::FromSlice;
 use std::{
     fs::{self, File},
     io::{BufReader, Cursor, Read, Seek},
@@ -182,9 +184,24 @@ impl ImageFile {
             encoder = encoder.with_exif_data(self.exif_data.clone());
         }
 
-        encoder.encode(self)?;
+        self.encoded_data = if self.has_transparency() {
+            debug!("{} has transparency, encoding alpha.", self.original_name());
+            let rgba = self.bitmap.to_rgba8();
+            let (w, h) = (self.width as usize, self.height as usize);
+            encoder.encode_rgba(Img::new(rgba.as_rgba(), w, h))?
+        } else {
+            let rgb = self.bitmap.to_rgb8();
+            let (w, h) = (self.width as usize, self.height as usize);
+            encoder.encode_rgb(Img::new(rgb.as_rgb(), w, h))?
+        }
+        .avif_file;
 
         Ok(self.encoded_data.len() as u64)
+    }
+
+    /// Any pixel not fully opaque; otherwise the alpha channel is dropped.
+    fn has_transparency(&self) -> bool {
+        self.bitmap.color().has_alpha() && self.bitmap.to_rgba8().pixels().any(|p| p.0[3] != 255)
     }
 
     pub fn save_avif(&self, path: Option<PathBuf>, name: Name, keep: bool) -> Result<PathBuf> {

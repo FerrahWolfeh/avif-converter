@@ -3,12 +3,14 @@ use cli::Args;
 use color_eyre::eyre::Result;
 use std::io::IsTerminal;
 
+// The encoder lives in the library; `crate::encoders` still names it here.
+use avif_converter::encoders;
+
 mod app;
 mod cli;
 mod console;
 mod core;
 mod decoder;
-mod encoders;
 mod exif;
 mod image_file;
 mod isobmff;

@@ -112,6 +112,12 @@ pub fn serialize<W: io::Write>(
         .write_slice(into_output, color_av1_data, alpha_av1_data)
 }
 
+impl Default for Aviffy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Aviffy {
     /// You will have to set image properties to match the AV1 bitstream.
     ///

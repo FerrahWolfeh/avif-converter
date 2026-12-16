@@ -1,15 +1,13 @@
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
 
 use color_eyre::eyre::Result;
 use imgref::Img;
-use log::{debug, trace};
+use log::trace;
 use rav1e::prelude::*;
-use rgb::{FromSlice, RGB, RGBA};
+use rgb::{RGB, RGBA};
 
 use crate::encoders::avif::format::{constants, Aviffy, GridLayout};
-use crate::image_file::ImageFile;
 
 use super::alpha::blurred_dirty_alpha;
 
@@ -223,6 +221,12 @@ pub struct Encoder {
     progress: Option<Arc<EncodeProgress>>,
 }
 
+impl Default for Encoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Builder methods
 impl Encoder {
     /// Start here
@@ -232,7 +236,7 @@ impl Encoder {
             quantizer: quality_to_quantizer(80.),
             alpha_quantizer: quality_to_quantizer(80.),
             speed: 5,
-            threads: crate::utils::sys_threads(0),
+            threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
             bit_depth: 10,
             exif: vec![],
             grid: GridMode::default(),
@@ -335,7 +339,7 @@ impl Encoder {
     /// This function takes 8-bit inputs, but will generate an AVIF file using 10-bit depth.
     ///
     /// returns AVIF file with info about sizes about AV1 payload.
-    fn encode_rgba(&self, in_buffer: Img<&[RGBA<u8>]>) -> Result<EncodedImage> {
+    pub fn encode_rgba(&self, in_buffer: Img<&[RGBA<u8>]>) -> Result<EncodedImage> {
         let new_alpha = blurred_dirty_alpha(in_buffer);
         let buffer = new_alpha.as_ref().map(|b| b.as_ref()).unwrap_or(in_buffer);
 
@@ -346,85 +350,54 @@ impl Encoder {
             8 => self.encode_raw_planes(
                 width,
                 height,
-                |x, y| rgb_to_8_bit_ycbcr(px(x, y).rgb()),
+                |x, y| rgb_to_8_bit_ycbcr(px(x, y).rgb(), 255.),
                 Some(|x, y| px(x, y).a),
             ),
             10 | 12 => self.encode_raw_planes(
                 width,
                 height,
-                |x, y| rgb_to_16_bit_ycbcr(px(x, y).rgb(), self.bit_depth),
+                |x, y| rgb_to_16_bit_ycbcr(px(x, y).rgb(), 255., self.bit_depth),
                 Some(|x, y| bitshift_16_bit(px(x, y).a, self.bit_depth)),
             ),
             _ => unimplemented!(),
         }
     }
 
-    fn encode_rgb(&self, buffer: Img<&[RGB<u8>]>) -> Result<EncodedImage> {
+    /// Make a new AVIF image from 8-bit RGB pixels.
+    pub fn encode_rgb(&self, buffer: Img<&[RGB<u8>]>) -> Result<EncodedImage> {
+        self.encode_opaque(buffer, 255.)
+    }
+
+    /// Make a new AVIF image from 16-bit RGB pixels (`0..=65535`), e.g. from
+    /// float sources, so 10 and 12-bit output keeps their precision.
+    pub fn encode_rgb16(&self, buffer: Img<&[RGB<u16>]>) -> Result<EncodedImage> {
+        self.encode_opaque(buffer, 65535.)
+    }
+
+    /// RGB pixels whose components go up to `in_max`.
+    fn encode_opaque<T: Copy + Into<f32>>(
+        &self,
+        buffer: Img<&[RGB<T>]>,
+        in_max: f32,
+    ) -> Result<EncodedImage> {
         let (width, height) = (buffer.width(), buffer.height());
         let px = |x: usize, y: usize| buffer[(x, y)];
-        let no_alpha = None::<fn(usize, usize) -> u8>;
 
         match self.bit_depth {
-            8 => {
-                self.encode_raw_planes(width, height, |x, y| rgb_to_8_bit_ycbcr(px(x, y)), no_alpha)
-            }
+            8 => self.encode_raw_planes(
+                width,
+                height,
+                |x, y| rgb_to_8_bit_ycbcr(px(x, y), in_max),
+                None::<fn(usize, usize) -> u8>,
+            ),
             10 | 12 => self.encode_raw_planes(
                 width,
                 height,
-                |x, y| rgb_to_16_bit_ycbcr(px(x, y), self.bit_depth),
+                |x, y| rgb_to_16_bit_ycbcr(px(x, y), in_max, self.bit_depth),
                 None::<fn(usize, usize) -> u16>,
             ),
             _ => unimplemented!(),
         }
-    }
-
-    pub fn encode(&self, image: &mut ImageFile) -> Result<()> {
-        if image.bitmap.color().has_alpha() {
-            let pix_data = image.bitmap.to_rgba8();
-
-            let start = Instant::now();
-            if Self::check_transparent_pixel(pix_data.as_rgba()) {
-                trace!("SIMD Eval took {:?}", start.elapsed());
-                debug!(
-                    "Image {} has transparency, encoding fully.",
-                    image.original_name()
-                );
-
-                let enc = self.encode_rgba(Img::new(
-                    image.bitmap.to_rgba8().as_rgba(),
-                    image.width as usize,
-                    image.height as usize,
-                ));
-
-                image.encoded_data = enc?.avif_file;
-
-                return Ok(());
-            }
-            trace!("SIMD Eval took {:?}", start.elapsed());
-            debug!(
-                "Image {} is opaque, discarding alpha channel.",
-                image.original_name()
-            )
-        }
-
-        let raw_map = image.bitmap.to_rgb8();
-
-        let binding = Img::new(
-            raw_map.as_rgb(),
-            image.width as usize,
-            image.height as usize,
-        );
-
-        image.encoded_data = self.encode_rgb(binding)?.avif_file;
-
-        Ok(())
-    }
-
-    fn check_transparent_pixel(image: &[RGBA<u8>]) -> bool {
-        // Isolate only the alpha channel.
-        let pixel_alpha = Vec::from_iter(image.iter().map(|pixel| pixel.a));
-
-        pixel_alpha.iter().any(|px| px != &255)
     }
 
     /// Encodes the image, as one AV1 image or a grid of them. `color` and
@@ -566,30 +539,30 @@ impl Encoder {
     }
 }
 
+/// `px` components go up to `in_max`.
 #[inline(always)]
-fn rgb_to_ycbcr(px: RGB<u8>, depth: u8) -> (u16, u16, u16) {
+fn rgb_to_ycbcr<T: Into<f32>>(px: RGB<T>, in_max: f32, depth: u8) -> (u16, u16, u16) {
     let matrix = [0.2990, 0.5870, 0.1140]; // BT601
+    let px = RGB::new(px.r.into(), px.g.into(), px.b.into());
 
     let max_value = ((1 << depth) - 1) as f32;
-    let scale = max_value / 255.;
+    let scale = max_value / in_max;
     let shift = (max_value * 0.5).round();
-    let y = scale * matrix[0] * f32::from(px.r)
-        + scale * matrix[1] * f32::from(px.g)
-        + scale * matrix[2] * f32::from(px.b);
-    let cb = (f32::from(px.b) * scale - y).mul_add(0.5 / (1. - matrix[2]), shift);
-    let cr = (f32::from(px.r) * scale - y).mul_add(0.5 / (1. - matrix[0]), shift);
+    let y = scale * matrix[0] * px.r + scale * matrix[1] * px.g + scale * matrix[2] * px.b;
+    let cb = (px.b * scale - y).mul_add(0.5 / (1. - matrix[2]), shift);
+    let cr = (px.r * scale - y).mul_add(0.5 / (1. - matrix[0]), shift);
     (y.round() as u16, cb.round() as u16, cr.round() as u16)
 }
 
 #[inline(always)]
-fn rgb_to_16_bit_ycbcr(px: RGB<u8>, depth: u8) -> [u16; 3] {
-    let (y, u, v) = rgb_to_ycbcr(px, depth);
+fn rgb_to_16_bit_ycbcr<T: Into<f32>>(px: RGB<T>, in_max: f32, depth: u8) -> [u16; 3] {
+    let (y, u, v) = rgb_to_ycbcr(px, in_max, depth);
     [y, u, v]
 }
 
 #[inline(always)]
-fn rgb_to_8_bit_ycbcr(px: RGB<u8>) -> [u8; 3] {
-    let (y, u, v) = rgb_to_ycbcr(px, 8);
+fn rgb_to_8_bit_ycbcr<T: Into<f32>>(px: RGB<T>, in_max: f32) -> [u8; 3] {
+    let (y, u, v) = rgb_to_ycbcr(px, in_max, 8);
     [y as u8, u as u8, v as u8]
 }
 

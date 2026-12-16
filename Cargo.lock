@@ -373,7 +373,6 @@ dependencies = [
  "rgb",
  "sha2",
  "ssimulacra2",
- "thiserror 2.0.18",
  "thread-priority",
  "walkdir",
 ]
