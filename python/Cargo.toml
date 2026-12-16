@@ -14,7 +14,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 avif-converter = { path = "..", default-features = false }
-imgref = "1.12.0"
+imgref = "1.12.3"
 numpy = "0.30.0"
 # One wheel for every Python from 3.10 on.
 pyo3 = { version = "0.30.1", features = ["abi3-py310"] }
