@@ -1,12 +1,13 @@
 use self::commands::Commands;
+use self::convert::Convert;
 use crate::encoders::avif::encode::GridMode;
 use crate::name_fun::Name;
 use clap::{Parser, ValueEnum};
-use color_eyre::eyre::Result;
 use log::{debug, error};
 use thread_priority::{set_current_thread_priority, ThreadPriority, ThreadPriorityValue};
 
 pub mod commands;
+pub mod convert;
 
 fn bit_values(s: &str) -> Result<u8, String> {
     const DEPTHS: [u8; 3] = [8, 10, 12];
@@ -21,75 +22,84 @@ fn bit_values(s: &str) -> Result<u8, String> {
     }
 }
 
+/// Without a command, converts the images given; `watch` and `compare` do
+/// the rest. A file named like a command needs a path: `./watch`.
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "avif-converter",
     about = "AVIF Toolkit — convert, inspect and watch images",
-    version
+    version,
+    args_conflicts_with_subcommands = true,
+    subcommand_negates_reqs = true
 )]
 pub struct Args {
     #[command(subcommand)]
-    pub command: Commands,
+    pub command: Option<Commands>,
 
+    #[command(flatten)]
+    pub convert: Convert,
+}
+
+impl Args {
+    pub fn init() -> Self {
+        Self::parse()
+    }
+}
+
+/// How each image is encoded and saved. Shared by converting and `watch`.
+#[derive(Debug, Clone, clap::Args)]
+#[command(next_help_heading = "Encoding")]
+pub struct EncodeArgs {
+    /// Image quality, 1–100. Higher is better and bigger.
     #[clap(
         short,
         long,
         default_value_t = 70,
-        value_name = "QUALITY",
-        global = true
+        value_name = "1-100",
+        value_parser = clap::value_parser!(u8).range(1..=100)
     )]
     pub quality: u8,
 
-    #[clap(short, long, default_value_t = 4, value_name = "SPEED", global = true)]
+    /// Encoder speed, 1–10. Lower is slower and makes smaller files.
+    #[clap(
+        short,
+        long,
+        default_value_t = 4,
+        value_name = "1-10",
+        value_parser = clap::value_parser!(u8).range(1..=10)
+    )]
     pub speed: u8,
 
-    #[clap(short, long, value_enum, default_value_t = Name::MD5, global = true)]
-    pub name_type: Name,
-
     /// Encoded image bit depth (8, 10, or 12).
-    #[clap(
-        short = 'd',
-        long,
-        default_value_t = 10,
-        value_parser(bit_values),
-        global = true
-    )]
+    #[clap(short = 'd', long, default_value_t = 10, value_parser(bit_values))]
     pub bit_depth: u8,
 
     /// Split big images into a grid of tiles, which decoders with a size
     /// limit (Android's, for one) can open: auto (only when needed), off, or
     /// the largest tile side in pixels (a multiple of 64, e.g. 2048).
-    #[clap(long, default_value = "auto", value_name = "GRID", global = true)]
+    #[clap(long, default_value = "auto", value_name = "GRID")]
     pub grid: GridMode,
 
-    /// Number of threads. 0 = auto-detect CPU count.
-    #[clap(
-        short,
-        long,
-        default_value_t = 0,
-        value_name = "THREADS",
-        global = true
-    )]
-    pub threads: usize,
+    /// How the output file is named: a hash of the AVIF, random, or the
+    /// source's own name.
+    #[clap(short, long, value_enum, default_value_t = Name::MD5)]
+    pub name_type: Name,
 
-    /// Suppress console output.
-    #[clap(long, default_value_t = false, global = true)]
-    pub quiet: bool,
-
-    /// Keep original file after conversion.
-    #[clap(short, long, default_value_t = false, global = true)]
+    /// Keep the original file after conversion.
+    #[clap(short, long)]
     pub keep: bool,
 
-    #[clap(long, default_value_t = false, global = true)]
+    /// Drop the alpha channel, making transparent images opaque.
+    #[clap(long)]
     pub remove_alpha: bool,
 
-    /// Encoder thread priority.
-    #[clap(short, long, value_enum, default_value_t = ThreadNice::Default, global = true)]
-    pub priority: ThreadNice,
+    /// Number of threads. 0 = all CPU cores.
+    #[clap(short, long, default_value_t = 0, value_name = "THREADS")]
+    pub threads: usize,
 
-    /// Force CLI output, skip the TUI even in an interactive terminal.
-    #[clap(long, default_value_t = false, global = true)]
-    pub no_tui: bool,
+    /// Encoder thread priority.
+    #[clap(short, long, value_enum, default_value_t = ThreadNice::Default)]
+    pub priority: ThreadNice,
 }
 
 /// Encoder thread priority. Values are `thread_priority` crossplatform
@@ -105,21 +115,67 @@ pub enum ThreadNice {
     Default = 55,
 }
 
-impl Args {
-    pub fn init() -> Self {
-        Self::parse()
-    }
-
+impl ThreadNice {
     /// Sets the calling thread's scheduler priority — called per worker thread.
-    pub fn set_encoder_priority_internal(thread_level: ThreadNice) {
-        if thread_level == ThreadNice::Default {
+    pub fn apply_to_current_thread(self) {
+        if self == ThreadNice::Default {
             return;
         }
-        let thread_response = ThreadPriorityValue::try_from(thread_level as u8).unwrap();
-        if set_current_thread_priority(ThreadPriority::Crossplatform(thread_response)).is_ok() {
-            debug!("Thread priority set to {thread_response:?}");
+        let value = ThreadPriorityValue::try_from(self as u8).unwrap();
+        if set_current_thread_priority(ThreadPriority::Crossplatform(value)).is_ok() {
+            debug!("Thread priority set to {value:?}");
         } else {
-            error!("Failed to set thread priority {thread_level:?} (raising it needs privileges). Leaving as default")
+            error!("Failed to set thread priority {self:?} (raising it needs privileges). Leaving as default")
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Args, clap::Error> {
+        Args::try_parse_from(std::iter::once("avif-converter").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn paths_without_a_command_convert() {
+        let args = parse(&["-q", "80", "a.png", "dir"]).unwrap();
+        assert!(args.command.is_none());
+        assert_eq!(
+            args.convert.path,
+            [PathBuf::from("a.png"), PathBuf::from("dir")]
+        );
+        assert_eq!(args.convert.encode.quality, 80);
+    }
+
+    #[test]
+    fn commands_take_their_own_options() {
+        let args = parse(&["watch", "-q", "80", "dir"]).unwrap();
+        match args.command {
+            Some(Commands::Watch(w)) => assert_eq!(w.encode.quality, 80),
+            other => panic!("expected watch, got {other:?}"),
+        }
+        // Options before the command make it a path to convert, which
+        // check_paths refuses with a hint.
+        let args = parse(&["-q", "80", "watch", "dir"]).unwrap();
+        let err = args.convert.check_paths().unwrap_err().to_string();
+        assert!(err.contains("avif-converter watch [OPTIONS]"), "{err}");
+    }
+
+    #[test]
+    fn a_path_is_required_without_a_command() {
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["-q", "80"]).is_err());
+    }
+
+    #[test]
+    fn out_of_range_values_are_rejected() {
+        for bad in [["-q", "0"], ["-q", "101"], ["-s", "0"], ["-s", "11"]] {
+            assert!(parse(&[bad[0], bad[1], "a.png"]).is_err(), "{bad:?}");
+        }
+        assert!(parse(&["-q", "100", "-s", "10", "a.png"]).is_ok());
+    }
+
+    use std::path::PathBuf;
 }

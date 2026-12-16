@@ -6,14 +6,14 @@ use clap::Args;
 use color_eyre::Result;
 use owo_colors::OwoColorize;
 
-use crate::cli::Args as Globals;
+use crate::cli::EncodeArgs;
 use crate::core::pipeline::{run_pipeline, ConvEvent, EncodeOpts};
 use crate::utils::parse_files;
 
+/// Converting images: the program's arguments when no command is given.
 #[derive(Args, Debug, Clone)]
-#[clap(author, about, long_about = None)]
-pub struct Avif {
-    /// File or directory containing images to convert.
+pub struct Convert {
+    /// Images, or directories to search for them, to convert to AVIF.
     #[clap(value_name = "PATH", required = true)]
     pub path: Vec<PathBuf>,
 
@@ -26,7 +26,7 @@ pub struct Avif {
     pub benchmark: bool,
 
     /// Output file (single input) or directory (any number of inputs).
-    #[clap(short, long, conflicts_with = "name_type", value_name = "OUTPUT")]
+    #[clap(short, long, value_name = "OUTPUT")]
     pub output_file: Option<PathBuf>,
 
     /// Send a desktop notification when all jobs finish.
@@ -43,22 +43,70 @@ pub struct Avif {
     #[cfg(feature = "viewer")]
     #[clap(short = 'v', long, default_value_t = false)]
     pub view: bool,
+
+    /// Print errors only.
+    #[clap(long, default_value_t = false)]
+    pub quiet: bool,
+
+    /// Print to the terminal instead of opening the TUI.
+    #[clap(long, default_value_t = false)]
+    pub no_tui: bool,
+
+    #[command(flatten)]
+    pub encode: EncodeArgs,
 }
 
-impl Avif {
+impl Convert {
     /// Pipeline options from the command line.
-    pub fn encode_opts(&self, globals: &Globals) -> EncodeOpts {
+    pub fn encode_opts(&self) -> EncodeOpts {
         EncodeOpts {
             benchmark: self.benchmark,
             output_file: self.output_file.clone(),
             score: self.score,
-            ..EncodeOpts::from_globals(globals)
+            ..EncodeOpts::from_args(&self.encode)
         }
     }
-}
 
-impl super::RunCmd for Avif {
-    fn run(self, globals: &Globals) -> Result<()> {
+    /// `--view` shows a window instead of the TUI.
+    pub fn wants_window(&self) -> bool {
+        #[cfg(feature = "viewer")]
+        return self.view;
+        #[cfg(not(feature = "viewer"))]
+        false
+    }
+
+    /// Fails on paths that don't exist, before anything is converted. A
+    /// command name among them means options came before the command
+    /// (`-q 80 watch dir`), which clap reads as paths to convert.
+    pub fn check_paths(&self) -> Result<()> {
+        use clap::CommandFactory;
+        let missing: Vec<&PathBuf> = self.path.iter().filter(|p| !p.exists()).collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let commands = crate::cli::Args::command();
+        if let Some(cmd) = missing
+            .iter()
+            .find_map(|p| commands.find_subcommand(p.as_os_str()))
+        {
+            let name = cmd.get_name();
+            color_eyre::eyre::bail!(
+                "no file named `{name}`. To run the `{name}` command, put its \
+                 options after it: avif-converter {name} [OPTIONS] ..."
+            );
+        }
+        let list = missing
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        color_eyre::eyre::bail!(
+            "{} not found: {list}",
+            if missing.len() == 1 { "path" } else { "paths" }
+        );
+    }
+
+    pub fn run(self) -> Result<()> {
         let files: Vec<PathBuf> = parse_files(&self.path, self.depth)
             .into_iter()
             .map(|f| f.metadata.path.clone())
@@ -68,7 +116,7 @@ impl super::RunCmd for Avif {
             return Ok(());
         }
 
-        let opts = self.encode_opts(globals);
+        let opts = self.encode_opts();
         opts.validate(files.len())?;
         #[cfg(feature = "viewer")]
         if self.view && files.len() != 1 {
@@ -76,33 +124,28 @@ impl super::RunCmd for Avif {
         }
 
         let total_files = files.len();
-        if !globals.quiet {
+        if !self.quiet {
             println!("Converting {total_files} file(s)...");
         }
 
         #[cfg(feature = "viewer")]
         if self.view {
-            return self.run_with_window(files, opts, globals);
+            return self.run_with_window(files, opts);
         }
 
         let (tx, rx) = mpsc::channel::<ConvEvent>();
         std::thread::spawn(move || run_pipeline(files, opts, tx));
-        let (success, total_orig, total_enc) = report(rx, globals.quiet, total_files, |_| {});
+        let (success, total_orig, total_enc) = report(rx, self.quiet, total_files, |_| {});
         self.finish(success, total_files, total_orig, total_enc)
     }
 }
 
-impl Avif {
+impl Convert {
     /// Encodes one file with the viewer open: live while it encodes, the
     /// comparison once the AVIF is saved. The window runs on this thread;
     /// the terminal report goes on as usual.
     #[cfg(feature = "viewer")]
-    fn run_with_window(
-        &self,
-        files: Vec<PathBuf>,
-        mut opts: EncodeOpts,
-        globals: &Globals,
-    ) -> Result<()> {
+    fn run_with_window(&self, files: Vec<PathBuf>, mut opts: EncodeOpts) -> Result<()> {
         use crate::viewer::{self, Request};
 
         opts.preview = true;
@@ -111,10 +154,11 @@ impl Avif {
 
         let (first_tx, first_rx) = mpsc::channel();
         let (next_tx, next_rx) = mpsc::channel();
+        let quiet = self.quiet;
         let (success, total_orig, total_enc) = std::thread::scope(|s| {
             // The senders move in, so they close when the report ends.
             let reporter = s.spawn(move || {
-                report(rx, globals.quiet, 1, |event| match event {
+                report(rx, quiet, 1, |event| match event {
                     ConvEvent::Begin {
                         path,
                         preview: Some(preview),

@@ -72,8 +72,8 @@ pub struct EncodeOpts {
 }
 
 impl EncodeOpts {
-    /// Options from the global command-line flags: saves files, no metrics.
-    pub fn from_globals(globals: &crate::cli::Args) -> Self {
+    /// Options from the encoding flags: saves files, no metrics.
+    pub fn from_args(globals: &crate::cli::EncodeArgs) -> Self {
         EncodeOpts {
             quality: globals.quality,
             speed: globals.speed,
@@ -124,7 +124,7 @@ pub fn run_pipeline(files: Vec<PathBuf>, opts: EncodeOpts, tx: Sender<ConvEvent>
             std::thread::Builder::new()
                 .name(format!("encoder-{i}"))
                 .spawn_scoped(s, move || {
-                    crate::cli::Args::set_encoder_priority_internal(opts.priority);
+                    opts.priority.apply_to_current_thread();
                     loop {
                         if opts.cancel.load(Ordering::Relaxed) {
                             break;

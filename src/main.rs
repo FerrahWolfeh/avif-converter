@@ -20,30 +20,26 @@ mod utils;
 #[cfg(feature = "viewer")]
 mod viewer;
 
-/// `avif --view` shows a window instead of the TUI.
-fn wants_window(_avif: &cli::commands::avif::Avif) -> bool {
-    #[cfg(feature = "viewer")]
-    return _avif.view;
-    #[cfg(not(feature = "viewer"))]
-    false
-}
-
 fn main() -> Result<()> {
     color_eyre::install()?;
     env_logger::builder().format_timestamp(None).init();
 
     let args = Args::init();
 
-    let use_tui = std::io::stdout().is_terminal() && !args.no_tui;
-
-    match args.command.clone() {
-        Commands::Avif(avif) if use_tui && !wants_window(&avif) => {
-            app::run(avif, &args)?;
-        }
-        Commands::Avif(avif) => avif.run(&args)?,
-        Commands::Watch(watch) => watch.run(&args)?,
+    match args.command {
+        Some(Commands::Watch(watch)) => watch.run()?,
         #[cfg(feature = "viewer")]
-        Commands::Compare(compare) => compare.run(&args)?,
+        Some(Commands::Compare(compare)) => compare.run()?,
+        None => {
+            let convert = args.convert;
+            convert.check_paths()?;
+            let use_tui = std::io::stdout().is_terminal() && !convert.no_tui;
+            if use_tui && !convert.wants_window() {
+                app::run(convert)?;
+            } else {
+                convert.run()?;
+            }
+        }
     }
 
     Ok(())

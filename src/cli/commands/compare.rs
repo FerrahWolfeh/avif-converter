@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use clap::Args;
 use color_eyre::Result;
 
-use crate::cli::Args as Globals;
 use crate::viewer::{self, Request};
 
 #[derive(Args, Debug, Clone)]
@@ -19,7 +18,7 @@ pub struct Compare {
 }
 
 impl super::RunCmd for Compare {
-    fn run(self, _globals: &Globals) -> Result<()> {
+    fn run(self) -> Result<()> {
         viewer::compare(Request::Files {
             original: self.original,
             encoded: self.encoded,

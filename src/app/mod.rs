@@ -9,8 +9,7 @@ use std::time::{Duration, Instant};
 use color_eyre::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 
-use crate::cli::commands::avif::Avif;
-use crate::cli::Args as Globals;
+use crate::cli::convert::Convert;
 use crate::cli::ThreadNice;
 use crate::core::pipeline::{run_pipeline, ConvEvent, EncodeOpts};
 use crate::core::preview::LivePreview;
@@ -166,18 +165,19 @@ pub struct ConvertSettings {
 }
 
 impl ConvertSettings {
-    pub fn new(globals: &Globals, avif_cmd: &Avif) -> Self {
+    pub fn new(convert: &Convert) -> Self {
+        let encode = &convert.encode;
         ConvertSettings {
-            quality: globals.quality,
-            speed: globals.speed,
-            bit_depth: globals.bit_depth,
-            grid: globals.grid,
-            threads: globals.threads,
-            name_type: globals.name_type,
-            keep: globals.keep,
-            remove_alpha: globals.remove_alpha,
-            score: avif_cmd.score,
-            priority: globals.priority,
+            quality: encode.quality,
+            speed: encode.speed,
+            bit_depth: encode.bit_depth,
+            grid: encode.grid,
+            threads: encode.threads,
+            name_type: encode.name_type,
+            keep: encode.keep,
+            remove_alpha: encode.remove_alpha,
+            score: convert.score,
+            priority: encode.priority,
         }
     }
 }
@@ -326,12 +326,12 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(globals: &Globals, avif_cmd: &Avif, preview: PreviewPane) -> Self {
+    pub fn new(convert: &Convert, preview: PreviewPane) -> Self {
         App {
             tab: Tab::Convert,
             settings_open: false,
             active_field: SettingsField::Quality,
-            settings: ConvertSettings::new(globals, avif_cmd),
+            settings: ConvertSettings::new(convert),
             job_status: JobStatus::Idle,
             cancel: Arc::new(AtomicBool::new(false)),
             rows: Vec::new(),
@@ -355,8 +355,8 @@ impl App {
 
     /// Discover files from the given paths and populate rows as Queued.
     /// Called at startup so the user sees the file list before pressing Enter.
-    pub fn discover(&mut self, avif_cmd: &Avif) {
-        let files = parse_files(&avif_cmd.path, avif_cmd.depth);
+    pub fn discover(&mut self, convert: &Convert) {
+        let files = parse_files(&convert.path, convert.depth);
         self.total_files = files.len();
         // Preserve existing skip flags when re-discovering (c=clear re-uses this).
         self.rows = files
@@ -380,7 +380,7 @@ impl App {
     }
 
     /// Start encoding with the current settings.
-    pub fn start_pipeline(&mut self, avif_cmd: &Avif) {
+    pub fn start_pipeline(&mut self, convert: &Convert) {
         // Sources removed by a previous run (keep = off) can't be re-encoded.
         self.rows.retain(|r| r.path.is_file());
         self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
@@ -413,8 +413,8 @@ impl App {
             name_type: s.name_type,
             keep: s.keep,
             remove_alpha: s.remove_alpha,
-            benchmark: avif_cmd.benchmark,
-            output_file: avif_cmd.output_file.clone(),
+            benchmark: convert.benchmark,
+            output_file: convert.output_file.clone(),
             priority: s.priority,
             cancel: Arc::new(AtomicBool::new(false)),
             score: s.score,
@@ -443,7 +443,7 @@ impl App {
         self.job_status = JobStatus::Stopping;
     }
 
-    pub fn clear_results(&mut self, avif_cmd: &Avif) {
+    pub fn clear_results(&mut self, convert: &Convert) {
         self.job_status = JobStatus::Idle;
         self.done_count = 0;
         self.error_count = 0;
@@ -454,7 +454,7 @@ impl App {
         self.message = None;
         self.rx = None;
         // Re-discover so the list is refreshed.
-        self.discover(avif_cmd);
+        self.discover(convert);
     }
 
     pub fn poll_events(&mut self) {
@@ -682,12 +682,12 @@ fn cycle_name(current: Name, dir: i32) -> Name {
 
 // ─── Entry point ─────────────────────────────────────────────────────────────
 
-pub fn run(avif_cmd: Avif, globals: &Globals) -> Result<()> {
+pub fn run(convert: Convert) -> Result<()> {
     install_panic_hook();
     let mut terminal = ratatui::try_init()?;
     // Before the event loop reads stdin: the terminal answers there.
     let preview = PreviewPane::detect();
-    let result = event_loop(&mut terminal, &avif_cmd, globals, preview);
+    let result = event_loop(&mut terminal, &convert, preview);
     ratatui::restore();
     result
 }
@@ -707,13 +707,12 @@ fn install_panic_hook() {
 
 fn event_loop(
     terminal: &mut ratatui::DefaultTerminal,
-    avif_cmd: &Avif,
-    globals: &Globals,
+    convert: &Convert,
     preview: PreviewPane,
 ) -> Result<()> {
-    let mut app = App::new(globals, avif_cmd, preview);
+    let mut app = App::new(convert, preview);
     // Discover files immediately so the list is visible before the job starts.
-    app.discover(avif_cmd);
+    app.discover(convert);
 
     let tick_interval = Duration::from_millis(50); // ~20 fps
     loop {
@@ -725,7 +724,7 @@ fn event_loop(
 
         if event::poll(tick_interval)? {
             if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press && handle_key(&mut app, avif_cmd, key.code) {
+                if key.kind == KeyEventKind::Press && handle_key(&mut app, convert, key.code) {
                     return Ok(());
                 }
             }
@@ -734,7 +733,7 @@ fn event_loop(
 }
 
 /// Handles one key press. Returns true when the app should quit now.
-fn handle_key(app: &mut App, avif_cmd: &Avif, code: KeyCode) -> bool {
+fn handle_key(app: &mut App, convert: &Convert, code: KeyCode) -> bool {
     match code {
         KeyCode::Esc if app.settings_open => {
             app.settings_open = false;
@@ -757,7 +756,7 @@ fn handle_key(app: &mut App, avif_cmd: &Avif, code: KeyCode) -> bool {
 
     // Settings popup is open — all keys go to the settings handler.
     if app.settings_open {
-        handle_settings_keys(app, avif_cmd, code);
+        handle_settings_keys(app, convert, code);
         return false;
     }
 
@@ -820,7 +819,7 @@ fn handle_key(app: &mut App, avif_cmd: &Avif, code: KeyCode) -> bool {
         }
         // Start / re-run.
         KeyCode::Char('r') | KeyCode::Enter if app.tab == Tab::Convert && app.is_idle() => {
-            app.start_pipeline(avif_cmd);
+            app.start_pipeline(convert);
         }
         // Compare the file under the cursor with its AVIF in a window.
         #[cfg(feature = "viewer")]
@@ -833,14 +832,14 @@ fn handle_key(app: &mut App, avif_cmd: &Avif, code: KeyCode) -> bool {
         }
         // Clear.
         KeyCode::Char('c') if app.job_status == JobStatus::Done => {
-            app.clear_results(avif_cmd);
+            app.clear_results(convert);
         }
         _ => {}
     }
     false
 }
 
-fn handle_settings_keys(app: &mut App, avif_cmd: &Avif, code: KeyCode) {
+fn handle_settings_keys(app: &mut App, convert: &Convert, code: KeyCode) {
     match code {
         KeyCode::Down | KeyCode::Char('j') => app.active_field = app.active_field.next(),
         KeyCode::Up | KeyCode::Char('k') => app.active_field = app.active_field.prev(),
@@ -849,7 +848,7 @@ fn handle_settings_keys(app: &mut App, avif_cmd: &Avif, code: KeyCode) {
         // Enter / r from inside the popup also starts the job and closes the popup.
         KeyCode::Char('r') | KeyCode::Enter if app.is_idle() => {
             app.settings_open = false;
-            app.start_pipeline(avif_cmd);
+            app.start_pipeline(convert);
         }
         // `s` or `?` closes the popup.
         KeyCode::Char('s') | KeyCode::Char('?') => {

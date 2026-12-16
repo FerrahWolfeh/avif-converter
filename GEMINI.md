@@ -21,11 +21,9 @@ This is a Rust-based command-line tool for batch converting images to the AVIF f
 src/
 ├── main.rs           # Entry point
 ├── cli/              # Command-line interface definitions
-│   ├── mod.rs        # CLI argument parsing and configuration
-│   └── commands/     # Command implementations
-│       ├── mod.rs    # Command enum and traits
-│       ├── avif.rs   # AVIF conversion command
-│       └── watch.rs  # File watching command
+│   ├── mod.rs        # CLI arguments; encoding flags (EncodeArgs)
+│   ├── convert.rs    # Converting: what runs when no command is given
+│   └── commands/     # Commands: watch, compare
 ├── encoders/         # Image encoding implementations
 │   └── avif/         # AVIF encoder with rav1e backend
 ├── decoders/         # Image decoding (referenced but not fully implemented)
@@ -76,26 +74,26 @@ cargo install --path .
 
 ```bash
 # Convert a single file
-avif-converter avif input.jpg
+avif-converter input.jpg
 
 # Convert all images in a directory
-avif-converter avif /path/to/images/
+avif-converter /path/to/images/
 
 # Convert with custom quality and speed
-avif-converter avif --quality 85 --speed 6 input.png
+avif-converter --quality 85 --speed 6 input.png
 ```
 
 ### Advanced Options
 
 ```bash
 # Convert with specific bit depth (8, 10, or 12)
-avif-converter avif --bit-depth 12 input.png
+avif-converter --bit-depth 12 input.png
 
 # Keep original files
-avif-converter avif --keep input.jpg
+avif-converter --keep input.jpg
 
 # Use specific thread count
-avif-converter avif --threads 4 /path/to/images/
+avif-converter --threads 4 /path/to/images/
 
 # Watch directory for new files
 avif-converter watch /path/to/images/

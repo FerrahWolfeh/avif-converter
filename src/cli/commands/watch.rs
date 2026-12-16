@@ -10,7 +10,7 @@ use log::{error, info};
 use notify::event::{AccessKind, AccessMode, ModifyKind, RenameMode};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
-use crate::cli::Args as Globals;
+use crate::cli::EncodeArgs;
 use crate::core::pipeline::{run_pipeline, ConvEvent, EncodeOpts};
 use crate::image_file::ImageFile;
 
@@ -25,10 +25,13 @@ pub struct Watch {
     /// Directory to watch recursively.
     #[clap(value_name = "PATH")]
     pub path: PathBuf,
+
+    #[command(flatten)]
+    pub encode: EncodeArgs,
 }
 
 impl RunCmd for Watch {
-    fn run(self, globals: &Globals) -> Result<()> {
+    fn run(self) -> Result<()> {
         let (tx, rx) = mpsc::channel();
         let mut watcher = RecommendedWatcher::new(tx, Config::default())?;
         watcher.watch(&self.path, RecursiveMode::Recursive)?;
@@ -41,7 +44,7 @@ impl RunCmd for Watch {
             while let Ok(ev) = rx.recv_timeout(SETTLE) {
                 collect(ev, &mut batch);
             }
-            convert(batch.into_iter().collect(), globals);
+            convert(batch.into_iter().collect(), &self.encode);
         }
         Ok(())
     }
@@ -71,11 +74,11 @@ fn collect(event: notify::Result<Event>, batch: &mut BTreeSet<PathBuf>) {
     }
 }
 
-fn convert(files: Vec<PathBuf>, globals: &Globals) {
+fn convert(files: Vec<PathBuf>, encode: &EncodeArgs) {
     if files.is_empty() {
         return;
     }
-    let opts = EncodeOpts::from_globals(globals);
+    let opts = EncodeOpts::from_args(encode);
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || run_pipeline(files, opts, tx));
     for event in rx {
