@@ -12,6 +12,7 @@ use crate::cli::commands::avif::Avif;
 use crate::cli::Args as Globals;
 use crate::cli::ThreadNice;
 use crate::core::pipeline::{run_pipeline, ConvEvent, EncodeOpts};
+use crate::encoders::avif::encode::GridMode;
 use crate::name_fun::Name;
 use crate::utils::parse_files;
 use std::path::PathBuf;
@@ -148,6 +149,8 @@ pub struct ConvertSettings {
     pub quality: u8,
     pub speed: u8,
     pub bit_depth: u8,
+    /// Not editable in the popup; taken from `--grid`.
+    pub grid: GridMode,
     pub threads: usize,
     pub name_type: Name,
     pub keep: bool,
@@ -164,6 +167,7 @@ impl ConvertSettings {
             quality: globals.quality,
             speed: globals.speed,
             bit_depth: globals.bit_depth,
+            grid: globals.grid,
             threads: globals.threads,
             name_type: globals.name_type,
             keep: globals.keep,
@@ -398,6 +402,7 @@ impl App {
             quality: s.quality,
             speed: s.speed,
             bit_depth: s.bit_depth,
+            grid: s.grid,
             threads: s.threads,
             name_type: s.name_type,
             keep: s.keep,

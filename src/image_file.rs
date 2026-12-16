@@ -1,8 +1,7 @@
-use crate::encoders::avif::encode::{EncodeProgress, Encoder};
+use crate::encoders::avif::encode::Encoder;
 use color_eyre::eyre::{bail, Result};
 use image::{imageops::overlay, DynamicImage, ImageBuffer, ImageFormat, ImageReader as Reader};
 use log::debug;
-use std::sync::Arc;
 use std::{
     fs::{self, File},
     io::{BufReader, Cursor, Read, Seek},
@@ -167,14 +166,11 @@ impl ImageFile {
         !self.bitmap.as_bytes().is_empty()
     }
 
+    /// Encodes the image with `encoder`, adding this file's Exif.
     pub fn convert_to_avif_stored(
         &mut self,
-        quality: u8,
-        speed: u8,
-        threads: usize,
-        depth: u8,
+        mut encoder: Encoder,
         remove_alpha: bool,
-        progress: Option<Arc<EncodeProgress>>,
     ) -> Result<u64> {
         if !self.is_loaded() {
             self.load_image_data(remove_alpha)?;
@@ -182,16 +178,6 @@ impl ImageFile {
 
         assert!(!self.bitmap.as_bytes().is_empty());
 
-        let mut encoder = Encoder::new()
-            .with_num_threads(threads)
-            .with_alpha_quality(quality as f32)
-            .with_quality(quality as f32)
-            .with_speed(speed)
-            .with_bit_depth(depth);
-
-        if let Some(p) = progress {
-            encoder = encoder.with_progress(p);
-        }
         if !self.exif_data.is_empty() {
             encoder = encoder.with_exif_data(self.exif_data.clone());
         }
@@ -243,6 +229,6 @@ impl ImageFile {
     }
 
     pub fn get_avif_bitmap(&self) -> Result<DynamicImage> {
-        Ok(Reader::with_format(Cursor::new(&self.encoded_data), ImageFormat::Avif).decode()?)
+        crate::decoder::decode_avif(&self.encoded_data)
     }
 }

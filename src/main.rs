@@ -7,6 +7,7 @@ mod app;
 mod cli;
 mod console;
 mod core;
+mod decoder;
 mod encoders;
 mod exif;
 mod image_file;

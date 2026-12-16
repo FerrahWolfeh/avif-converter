@@ -354,6 +354,7 @@ dependencies = [
  "clap",
  "color-eyre",
  "crossterm 0.29.0",
+ "dav1d",
  "env_logger",
  "hex",
  "image",

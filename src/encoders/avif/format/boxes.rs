@@ -165,7 +165,7 @@ impl MpegBox for MetaBox<'_> {
 /// Item Info box
 #[derive(Debug, Clone)]
 pub struct IinfBox {
-    pub items: ArrayVec<InfeBox, 3>,
+    pub items: Vec<InfeBox>,
 }
 
 impl MpegBox for IinfBox {
@@ -192,6 +192,8 @@ pub struct InfeBox {
     pub id: u16,
     pub typ: FourCC,
     pub name: &'static str,
+    /// Not meant to be shown on its own (e.g. a tile of a `grid`).
+    pub hidden: bool,
 }
 
 impl MpegBox for InfeBox {
@@ -205,7 +207,8 @@ impl MpegBox for InfeBox {
     }
 
     fn write<B: WriterBackend>(&self, w: &mut Writer<B>) -> Result<(), B::Error> {
-        let mut b = w.full_box(self.len(), *b"infe", 2)?;
+        let mut b = w.basic_box(self.len(), *b"infe")?;
+        b.push(&[2, 0, 0, u8::from(self.hidden)])?; // version 2, flags
         b.u16(self.id)?;
         b.u16(0)?;
         b.push(&self.typ.0)?;
@@ -292,19 +295,21 @@ impl IpcoProp {
 /// Item Property Container box
 #[derive(Debug, Clone)]
 pub struct IpcoBox {
-    props: ArrayVec<IpcoProp, 7>,
+    props: Vec<IpcoProp>,
 }
 
 impl IpcoBox {
     pub fn new() -> Self {
-        Self {
-            props: ArrayVec::new(),
-        }
+        Self { props: Vec::new() }
     }
 
+    /// `None` past 127 properties, the most `ipma`'s 7-bit index can address.
     #[must_use]
     pub fn push(&mut self, prop: IpcoProp) -> Option<u8> {
-        self.props.try_push(prop).ok()?;
+        if self.props.len() >= 127 {
+            return None;
+        }
+        self.props.push(prop);
         Some(self.props.len() as u8) // the spec wants them off by one
     }
 
@@ -399,7 +404,7 @@ pub struct IpmaEntry {
 
 #[derive(Debug, Clone)]
 pub struct IpmaBox {
-    pub entries: ArrayVec<IpmaEntry, 2>,
+    pub entries: Vec<IpmaEntry>,
 }
 
 impl MpegBox for IpmaBox {
@@ -430,10 +435,11 @@ impl MpegBox for IpmaBox {
 }
 
 /// Item Reference box
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Clone)]
 pub struct IrefEntryBox {
     pub from_id: u16,
-    pub to_id: u16,
+    /// In order: for `dimg` this is the tile order of the grid.
+    pub to_ids: Vec<u16>,
     pub typ: FourCC,
 }
 
@@ -443,20 +449,23 @@ impl MpegBox for IrefEntryBox {
         BASIC_BOX_SIZE
             + 2 // from
             + 2 // refcount
-            + 2 // to
+            + 2 * self.to_ids.len()
     }
 
     fn write<B: WriterBackend>(&self, w: &mut Writer<B>) -> Result<(), B::Error> {
         let mut b = w.basic_box(self.len(), self.typ.0)?;
         b.u16(self.from_id)?;
-        b.u16(1)?;
-        b.u16(self.to_id)
+        b.u16(self.to_ids.len() as u16)?;
+        for &to in &self.to_ids {
+            b.u16(to)?;
+        }
+        Ok(())
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct IrefBox {
-    pub entries: ArrayVec<IrefEntryBox, 3>,
+    pub entries: Vec<IrefEntryBox>,
 }
 
 impl MpegBox for IrefBox {
@@ -583,7 +592,7 @@ impl MpegBox for PitmBox {
 pub struct IlocBox<'data> {
     /// update before writing
     pub absolute_offset_start: Option<NonZeroU32>,
-    pub items: ArrayVec<IlocItem<'data>, 3>,
+    pub items: Vec<IlocItem<'data>>,
 }
 
 #[derive(Debug, Clone)]

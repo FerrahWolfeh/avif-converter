@@ -1,4 +1,5 @@
 use self::commands::Commands;
+use crate::encoders::avif::encode::GridMode;
 use crate::name_fun::Name;
 use clap::{Parser, ValueEnum};
 use color_eyre::eyre::Result;
@@ -54,6 +55,12 @@ pub struct Args {
         global = true
     )]
     pub bit_depth: u8,
+
+    /// Split big images into a grid of tiles, which decoders with a size
+    /// limit (Android's, for one) can open: auto (only when needed), off, or
+    /// the largest tile side in pixels (a multiple of 64, e.g. 2048).
+    #[clap(long, default_value = "auto", value_name = "GRID", global = true)]
+    pub grid: GridMode,
 
     /// Number of threads. 0 = auto-detect CPU count.
     #[clap(

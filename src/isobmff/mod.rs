@@ -1,5 +1,6 @@
 pub mod exif_reader;
 
+use std::borrow::Cow;
 use std::path::Path;
 
 // Reuse the already-defined color space enums from the write side.
@@ -122,6 +123,25 @@ pub struct ImageProps {
     pub matrix: Option<u16>,
     pub full_range: Option<bool>,
     pub has_alpha: bool,
+}
+
+/// The coded data of an image item: one AV1 payload, or a `grid` of them.
+#[derive(Debug)]
+pub struct CodedImage<'a> {
+    /// Size of the whole image (the grid's output size).
+    pub width: u32,
+    pub height: u32,
+    /// `(columns, rows)`; `(1, 1)` for a plain `av01` item.
+    pub grid: (u32, u32),
+    /// AV1 payloads in row-major order.
+    pub tiles: Vec<Cow<'a, [u8]>>,
+}
+
+/// The primary image of an AVIF and its alpha, ready for an AV1 decoder.
+#[derive(Debug)]
+pub struct CodedAvif<'a> {
+    pub color: CodedImage<'a>,
+    pub alpha: Option<CodedImage<'a>>,
 }
 
 /// `auxC` types that mark an auxiliary image as alpha (AVIF and HEIF).
@@ -266,7 +286,16 @@ pub fn parse_bytes(data: &[u8]) -> Result<ParsedAvif, String> {
         let items = MetaItems::collect(meta);
         if let Some(primary) = items.primary() {
             props = items.props_of(primary);
-            props.has_alpha = items.has_alpha(primary);
+            props.has_alpha = items.alpha_of(primary).is_some();
+            // A grid has no av1C of its own; its tiles say how they're coded.
+            if props.bit_depth.is_none() {
+                if let Some(&tile) = items.tiles_of(primary).and_then(|t| t.first()) {
+                    let tile = items.props_of(tile);
+                    props.bit_depth = tile.bit_depth;
+                    props.monochrome = tile.monochrome;
+                    props.subsampling_xy = tile.subsampling_xy;
+                }
+            }
         }
         if let Some(raw) = items.exif_payload(data) {
             exif_tags = exif_reader::decode_exif(raw).unwrap_or_default();
@@ -277,6 +306,24 @@ pub fn parse_bytes(data: &[u8]) -> Result<ParsedAvif, String> {
         root_boxes,
         props,
         exif_tags,
+    })
+}
+
+/// Finds the AV1 data of the primary image (and its alpha) in an AVIF file.
+pub fn coded_images(data: &[u8]) -> Result<CodedAvif<'_>, String> {
+    let root_boxes = walk_box_list(data, 0, data.len());
+    let meta = root_boxes
+        .iter()
+        .find(|n| &n.fourcc == b"meta")
+        .ok_or("no meta box")?;
+    let items = MetaItems::collect(meta);
+    let primary = items.primary().ok_or("no primary item")?;
+    Ok(CodedAvif {
+        color: items.coded(primary, data)?,
+        alpha: items
+            .alpha_of(primary)
+            .map(|id| items.coded(id, data))
+            .transpose()?,
     })
 }
 
@@ -563,6 +610,8 @@ struct MetaItems<'a> {
     properties: Vec<&'a BoxDetail>,
     associations: Vec<&'a IpmaEntry>,
     refs: Vec<&'a ItemRef>,
+    /// Payload range of `idat`, for items stored with construction method 1.
+    idat: Option<(usize, usize)>,
 }
 
 impl<'a> MetaItems<'a> {
@@ -576,6 +625,7 @@ impl<'a> MetaItems<'a> {
                 _ => {}
             }
             match &child.fourcc {
+                b"idat" => m.idat = Some((child.offset + 8, child.offset + child.size)),
                 b"iinf" => {
                     for infe in &child.children {
                         if let BoxDetail::Infe { id, item_type } = &infe.detail {
@@ -664,15 +714,117 @@ impl<'a> MetaItems<'a> {
     }
 
     /// An item that is an `auxl` of `primary` and whose `auxC` says alpha.
-    fn has_alpha(&self, primary: u32) -> bool {
+    fn alpha_of(&self, primary: u32) -> Option<u32> {
         self.refs
             .iter()
             .filter(|r| &r.kind == b"auxl" && r.to.contains(&primary))
-            .any(|r| {
+            .find(|r| {
                 self.properties_of(r.from).any(
                     |d| matches!(d, BoxDetail::AuxC { urn } if ALPHA_URNS.contains(&urn.as_str())),
                 )
             })
+            .map(|r| r.from)
+    }
+
+    fn item_type(&self, item: u32) -> Option<[u8; 4]> {
+        self.infos
+            .iter()
+            .find(|(id, _)| *id == item)
+            .map(|(_, t)| *t)
+    }
+
+    /// The tiles of a `grid` item, in order (its `dimg` references).
+    fn tiles_of(&self, item: u32) -> Option<&'a [u32]> {
+        self.refs
+            .iter()
+            .find(|r| &r.kind == b"dimg" && r.from == item)
+            .map(|r| r.to.as_slice())
+    }
+
+    /// An item's bytes, from the file (construction method 0) or from `idat`
+    /// (1). Several extents are joined.
+    fn item_data<'d>(&self, item: u32, data: &'d [u8]) -> Result<Cow<'d, [u8]>, String> {
+        let loc = self
+            .locations
+            .iter()
+            .find(|l| l.item_id == item)
+            .ok_or(format!("item {item} has no location"))?;
+        let (base, end) = match loc.construction_method {
+            0 => (0, data.len()),
+            1 => self
+                .idat
+                .ok_or(format!("item {item} is in a missing idat"))?,
+            m => {
+                return Err(format!(
+                    "item {item}: construction method {m} not supported"
+                ))
+            }
+        };
+        let extent = |&(offset, len): &(usize, usize)| {
+            let start = base.checked_add(offset)?;
+            data.get(start..start.checked_add(len)?.min(end).max(start))
+                .filter(|e| e.len() == len)
+        };
+        let mut extents = loc.extents.iter().map(extent);
+        let truncated = || format!("item {item} lies outside the file");
+        match loc.extents.len() {
+            1 => Ok(Cow::Borrowed(
+                extents.next().flatten().ok_or_else(truncated)?,
+            )),
+            _ => Ok(Cow::Owned(
+                extents
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(truncated)?
+                    .concat(),
+            )),
+        }
+    }
+
+    /// The AV1 payloads of an `av01` or `grid` item.
+    fn coded<'d>(&self, item: u32, data: &'d [u8]) -> Result<CodedImage<'d>, String> {
+        match &self
+            .item_type(item)
+            .ok_or(format!("item {item} has no type"))?
+        {
+            b"av01" => {
+                let props = self.props_of(item);
+                Ok(CodedImage {
+                    width: props.width,
+                    height: props.height,
+                    grid: (1, 1),
+                    tiles: vec![self.item_data(item, data)?],
+                })
+            }
+            b"grid" => {
+                let descriptor = self.item_data(item, data)?;
+                let (cols, rows, width, height) =
+                    parse_grid(&descriptor).ok_or(format!("item {item}: bad grid descriptor"))?;
+                let ids = self.tiles_of(item).unwrap_or_default();
+                if ids.len() != (cols * rows) as usize {
+                    return Err(format!(
+                        "grid {item} is {cols}×{rows} but has {} tiles",
+                        ids.len()
+                    ));
+                }
+                let tiles = ids
+                    .iter()
+                    .map(|&id| match self.item_type(id) {
+                        Some(t) if &t == b"av01" => self.item_data(id, data),
+                        _ => Err(format!("grid tile {id} is not an av01 item")),
+                    })
+                    .collect::<Result<_, _>>()?;
+                Ok(CodedImage {
+                    width,
+                    height,
+                    grid: (cols, rows),
+                    tiles,
+                })
+            }
+            t => Err(format!(
+                "item type {:?} not supported",
+                String::from_utf8_lossy(t)
+            )),
+        }
     }
 
     /// The TIFF data of the first `Exif` item, if it is stored as a single
@@ -689,6 +841,21 @@ impl<'a> MetaItems<'a> {
         let tiff_off = 4 + read_u32(item, 0) as usize;
         item.get(tiff_off..)
     }
+}
+
+/// `ImageGrid` payload: `(columns, rows, output width, output height)`.
+fn parse_grid(payload: &[u8]) -> Option<(u32, u32, u32, u32)> {
+    let mut r = Reader::new(payload);
+    if r.u8()? != 0 {
+        return None; // version
+    }
+    let wide = r.u8()? & 1 == 1;
+    let rows = u32::from(r.u8()?) + 1;
+    let cols = u32::from(r.u8()?) + 1;
+    let size = if wide { 4 } else { 2 };
+    let width = r.uint(size)? as u32;
+    let height = r.uint(size)? as u32;
+    Some((cols, rows, width, height))
 }
 
 // ─── Little helpers ───────────────────────────────────────────────────────────
@@ -785,8 +952,11 @@ mod tests {
         .save(&png)
         .unwrap();
         let mut file = ImageFile::new_from_path(&png).unwrap();
-        file.convert_to_avif_stored(60, 10, 1, 10, false, None)
-            .unwrap();
+        let encoder = crate::encoders::avif::encode::Encoder::new()
+            .with_quality(60.)
+            .with_speed(10)
+            .with_num_threads(1);
+        file.convert_to_avif_stored(encoder, false).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         file.encoded_data.clone()
     }

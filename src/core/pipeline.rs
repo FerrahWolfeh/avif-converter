@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use color_eyre::eyre::{bail, eyre, Result};
 
 use crate::cli::ThreadNice;
-use crate::encoders::avif::encode::EncodeProgress;
+use crate::encoders::avif::encode::{EncodeProgress, Encoder, GridMode};
 use crate::image_file::ImageFile;
 use crate::name_fun::Name;
 use crate::utils::sys_threads;
@@ -51,6 +51,7 @@ pub struct EncodeOpts {
     pub quality: u8,
     pub speed: u8,
     pub bit_depth: u8,
+    pub grid: GridMode,
     /// 0 = all available cores.
     pub threads: usize,
     pub name_type: Name,
@@ -72,6 +73,7 @@ impl EncodeOpts {
             quality: globals.quality,
             speed: globals.speed,
             bit_depth: globals.bit_depth,
+            grid: globals.grid,
             threads: globals.threads,
             name_type: globals.name_type,
             keep: globals.keep,
@@ -162,14 +164,15 @@ fn encode_one(
     let mut image = ImageFile::new_from_path(path)?;
     let orig_size = image.metadata.size;
 
-    let enc_size = image.convert_to_avif_stored(
-        opts.quality,
-        opts.speed,
-        threads,
-        opts.bit_depth,
-        opts.remove_alpha,
-        Some(Arc::clone(&progress)),
-    )?;
+    let encoder = Encoder::new()
+        .with_num_threads(threads)
+        .with_quality(opts.quality.into())
+        .with_alpha_quality(opts.quality.into())
+        .with_speed(opts.speed)
+        .with_bit_depth(opts.bit_depth)
+        .with_grid(opts.grid)
+        .with_progress(Arc::clone(&progress));
+    let enc_size = image.convert_to_avif_stored(encoder, opts.remove_alpha)?;
     let elapsed = started.elapsed();
 
     let score = if opts.score {

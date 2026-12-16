@@ -30,7 +30,54 @@ pub struct Aviffy {
     width: u32,
     height: u32,
     bit_depth: u8,
+    /// AV1 `seq_level_idx` written in `av1C`; must match the bitstream.
+    level_idx: u8,
     exif: Option<Vec<u8>>,
+}
+
+/// How an image is split into equally sized, separately coded tiles (an
+/// `ImageGrid` derived item). Tiles go in row-major order; the right and
+/// bottom ones are cropped to the image size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GridLayout {
+    pub cols: u32,
+    pub rows: u32,
+    pub tile_width: u32,
+    pub tile_height: u32,
+}
+
+impl GridLayout {
+    pub fn tiles(&self) -> usize {
+        (self.cols * self.rows) as usize
+    }
+
+    /// The tiles reach past the image, but no tile lies wholly outside it
+    /// (MIAF requires that) and there are at most 256 per side.
+    fn covers(&self, width: u32, height: u32) -> bool {
+        let fits = |n: u32, tile: u32, len: u32| {
+            (1..=256).contains(&n) && tile > 0 && n * tile >= len && (n - 1) * tile < len
+        };
+        fits(self.cols, self.tile_width, width) && fits(self.rows, self.tile_height, height)
+    }
+
+    /// The `grid` item's payload (ISO/IEC 23008-12, ImageGrid).
+    fn descriptor(&self, width: u32, height: u32) -> Vec<u8> {
+        let large = width > u32::from(u16::MAX) || height > u32::from(u16::MAX);
+        let mut d = vec![
+            0,
+            u8::from(large),
+            (self.rows - 1) as u8,
+            (self.cols - 1) as u8,
+        ];
+        for v in [width, height] {
+            if large {
+                d.extend_from_slice(&v.to_be_bytes());
+            } else {
+                d.extend_from_slice(&(v as u16).to_be_bytes());
+            }
+        }
+        d
+    }
 }
 
 /// Makes an AVIF file given encoded AV1 data (create the data with [`rav1e`](https://lib.rs/rav1e))
@@ -80,6 +127,7 @@ impl Aviffy {
             width: 0,
             height: 0,
             bit_depth: 0,
+            level_idx: 31,
             colr: Default::default(),
             exif: None,
         }
@@ -175,8 +223,16 @@ impl Aviffy {
         height: u32,
         depth_bits: u8,
     ) -> io::Result<()> {
-        self.make_boxes(color_av1_data, alpha_av1_data, width, height, depth_bits)?
-            .write(into_output)
+        let alpha = alpha_av1_data.as_ref().map(std::slice::from_ref);
+        self.make_boxes(
+            std::slice::from_ref(&color_av1_data),
+            alpha,
+            None,
+            width,
+            height,
+            depth_bits,
+        )?
+        .write(into_output)
     }
 
     /// See [`Self::write`]
@@ -187,9 +243,11 @@ impl Aviffy {
         color_av1_data: &[u8],
         alpha_av1_data: Option<&[u8]>,
     ) -> io::Result<()> {
+        let alpha = alpha_av1_data.as_ref().map(std::slice::from_ref);
         self.make_boxes(
-            color_av1_data,
-            alpha_av1_data,
+            std::slice::from_ref(&color_av1_data),
+            alpha,
+            None,
             self.width,
             self.height,
             self.bit_depth,
@@ -197,85 +255,137 @@ impl Aviffy {
         .write(into_output)
     }
 
+    /// Image data for [`AvifFile`]: one AV1 item, or a `grid` of them.
     fn make_boxes<'data>(
         &'data self,
-        color_av1_data: &'data [u8],
-        alpha_av1_data: Option<&'data [u8]>,
+        color: &'data [&'data [u8]],
+        alpha: Option<&'data [&'data [u8]]>,
+        grid: Option<(GridLayout, &'data [u8])>,
         width: u32,
         height: u32,
         depth_bits: u8,
     ) -> io::Result<AvifFile<'data>> {
+        let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidInput, msg);
         if ![8, 10, 12].contains(&depth_bits) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "depth must be 8/10/12",
-            ));
+            return Err(invalid("depth must be 8/10/12"));
+        }
+        let tiles = grid.map_or(1, |(g, _)| g.tiles());
+        if color.len() != tiles || alpha.is_some_and(|a| a.len() != tiles) {
+            return Err(invalid("number of AV1 payloads doesn't match the grid"));
         }
 
-        let mut image_items = ArrayVec::new();
-        let mut iloc_items = ArrayVec::new();
-        let mut ipma_entries = ArrayVec::new();
-        let mut irefs = ArrayVec::new();
+        let mut image_items = Vec::new();
+        let mut iloc_items = Vec::new();
+        let mut ipma_entries = Vec::new();
+        let mut irefs = Vec::new();
         let mut ipco = IpcoBox::new();
         let color_image_id = 1;
         let alpha_image_id = 2;
         let exif_id = 3;
+        // Grid tiles: colour ones, then alpha ones.
+        let tile_ids = |first: u16| first..first + tiles as u16;
+        let color_tile_ids = tile_ids(4);
+        let alpha_tile_ids = tile_ids(4 + tiles as u16);
         const ESSENTIAL_BIT: u8 = 0x80;
         let color_depth_bits = depth_bits;
         let alpha_depth_bits = depth_bits; // Sadly, the spec requires these to match.
+        let mut push = |prop| ipco.push(prop).ok_or(io::ErrorKind::InvalidInput);
 
-        image_items.push(InfeBox {
-            id: color_image_id,
-            typ: FourCC(*b"av01"),
-            name: "",
-        });
-
-        let ispe_prop = ipco
-            .push(IpcoProp::Ispe(IspeBox { width, height }))
-            .ok_or(io::ErrorKind::InvalidInput)?;
-
-        // This is redundant, but Chrome wants it, and checks that it matches :(
-        let av1c_color_prop = ipco
-            .push(IpcoProp::Av1C(Av1CBox {
-                seq_profile: self
-                    .min_seq_profile
-                    .max(if color_depth_bits >= 12 { 2 } else { 0 }),
-                seq_level_idx_0: 31,
-                seq_tier_0: false,
-                high_bitdepth: color_depth_bits >= 10,
-                twelve_bit: color_depth_bits >= 12,
-                monochrome: self.monochrome,
-                chroma_subsampling_x: self.chroma_subsampling.0,
-                chroma_subsampling_y: self.chroma_subsampling.1,
-                chroma_sample_position: 0,
-            }))
-            .ok_or(io::ErrorKind::InvalidInput)?;
-
-        // Useless bloat
-        let pixi_3 = ipco
-            .push(IpcoProp::Pixi(PixiBox {
-                channels: 3,
-                depth: color_depth_bits,
-            }))
-            .ok_or(io::ErrorKind::InvalidInput)?;
-
-        let mut ipma = IpmaEntry {
-            item_id: color_image_id,
-            prop_ids: from_array([ispe_prop, av1c_color_prop | ESSENTIAL_BIT, pixi_3]),
+        let ispe_prop = push(IpcoProp::Ispe(IspeBox { width, height }))?;
+        // Each tile is a whole AV1 image of the tile's size.
+        let tile_ispe_prop = match grid {
+            Some((g, _)) => push(IpcoProp::Ispe(IspeBox {
+                width: g.tile_width,
+                height: g.tile_height,
+            }))?,
+            None => ispe_prop,
         };
 
+        // This is redundant, but Chrome wants it, and checks that it matches :(
+        let av1c_color_prop = push(IpcoProp::Av1C(Av1CBox {
+            seq_profile: self
+                .min_seq_profile
+                .max(if color_depth_bits >= 12 { 2 } else { 0 }),
+            seq_level_idx_0: self.level_idx,
+            seq_tier_0: false,
+            high_bitdepth: color_depth_bits >= 10,
+            twelve_bit: color_depth_bits >= 12,
+            monochrome: self.monochrome,
+            chroma_subsampling_x: self.chroma_subsampling.0,
+            chroma_subsampling_y: self.chroma_subsampling.1,
+            chroma_sample_position: 0,
+        }))?;
+
+        // Useless bloat
+        let pixi_3 = push(IpcoProp::Pixi(PixiBox {
+            channels: 3,
+            depth: color_depth_bits,
+        }))?;
+
         // Redundant info, already in AV1
-        let colr_color_prop = ipco
-            .push(IpcoProp::Colr(self.colr))
-            .ok_or(io::ErrorKind::InvalidInput)?;
-        ipma.prop_ids.push(colr_color_prop);
-        ipma_entries.push(ipma);
+        let colr_color_prop = push(IpcoProp::Colr(self.colr))?;
+
+        let av1_item = |id, hidden| InfeBox {
+            id,
+            typ: FourCC(*b"av01"),
+            name: "",
+            hidden,
+        };
+
+        match grid {
+            None => {
+                image_items.push(av1_item(color_image_id, false));
+                ipma_entries.push(IpmaEntry {
+                    item_id: color_image_id,
+                    prop_ids: from_array([
+                        ispe_prop,
+                        av1c_color_prop | ESSENTIAL_BIT,
+                        pixi_3,
+                        colr_color_prop,
+                    ]),
+                });
+            }
+            Some((_, descriptor)) => {
+                image_items.push(InfeBox {
+                    id: color_image_id,
+                    typ: FourCC(*b"grid"),
+                    name: "",
+                    hidden: false,
+                });
+                ipma_entries.push(IpmaEntry {
+                    item_id: color_image_id,
+                    prop_ids: from_array([ispe_prop, pixi_3, colr_color_prop]),
+                });
+                iloc_items.push(IlocItem {
+                    id: color_image_id,
+                    extents: [IlocExtent { data: descriptor }],
+                });
+                for id in color_tile_ids.clone() {
+                    image_items.push(av1_item(id, true));
+                    ipma_entries.push(IpmaEntry {
+                        item_id: id,
+                        prop_ids: from_array([
+                            tile_ispe_prop,
+                            av1c_color_prop | ESSENTIAL_BIT,
+                            pixi_3,
+                            colr_color_prop,
+                        ]),
+                    });
+                }
+                irefs.push(IrefEntryBox {
+                    from_id: color_image_id,
+                    to_ids: color_tile_ids.clone().collect(),
+                    typ: FourCC(*b"dimg"),
+                });
+            }
+        }
 
         if let Some(exif_data) = self.exif.as_deref() {
             image_items.push(InfeBox {
                 id: exif_id,
                 typ: FourCC(*b"Exif"),
                 name: "",
+                hidden: false,
             });
 
             iloc_items.push(IlocItem {
@@ -285,91 +395,133 @@ impl Aviffy {
 
             irefs.push(IrefEntryBox {
                 from_id: exif_id,
-                to_id: color_image_id,
+                to_ids: vec![color_image_id],
                 typ: FourCC(*b"cdsc"),
             });
         }
 
-        if let Some(alpha_data) = alpha_av1_data {
-            image_items.push(InfeBox {
-                id: alpha_image_id,
-                typ: FourCC(*b"av01"),
-                name: "",
-            });
-
+        if let Some(alpha) = alpha {
             irefs.push(IrefEntryBox {
                 from_id: alpha_image_id,
-                to_id: color_image_id,
+                to_ids: vec![color_image_id],
                 typ: FourCC(*b"auxl"),
             });
 
             if self.premultiplied_alpha {
                 irefs.push(IrefEntryBox {
                     from_id: color_image_id,
-                    to_id: alpha_image_id,
+                    to_ids: vec![alpha_image_id],
                     typ: FourCC(*b"prem"),
                 });
             }
 
-            let av1c_alpha_prop = ipco
-                .push(boxes::IpcoProp::Av1C(Av1CBox {
-                    seq_profile: if alpha_depth_bits >= 12 { 2 } else { 0 },
-                    seq_level_idx_0: 31,
-                    seq_tier_0: false,
-                    high_bitdepth: alpha_depth_bits >= 10,
-                    twelve_bit: alpha_depth_bits >= 12,
-                    monochrome: true,
-                    chroma_subsampling_x: true,
-                    chroma_subsampling_y: true,
-                    chroma_sample_position: 0,
-                }))
-                .ok_or(io::ErrorKind::InvalidInput)?;
+            let av1c_alpha_prop = push(IpcoProp::Av1C(Av1CBox {
+                seq_profile: if alpha_depth_bits >= 12 { 2 } else { 0 },
+                seq_level_idx_0: self.level_idx,
+                seq_tier_0: false,
+                high_bitdepth: alpha_depth_bits >= 10,
+                twelve_bit: alpha_depth_bits >= 12,
+                monochrome: true,
+                chroma_subsampling_x: true,
+                chroma_subsampling_y: true,
+                chroma_sample_position: 0,
+            }))?;
 
             // So pointless
-            let pixi_1 = ipco
-                .push(IpcoProp::Pixi(PixiBox {
-                    channels: 1,
-                    depth: alpha_depth_bits,
-                }))
-                .ok_or(io::ErrorKind::InvalidInput)?;
+            let pixi_1 = push(IpcoProp::Pixi(PixiBox {
+                channels: 1,
+                depth: alpha_depth_bits,
+            }))?;
 
             // that's a silly way to add 1 bit of information, isn't it?
-            let auxc_prop = ipco
-                .push(IpcoProp::AuxC(AuxCBox {
-                    urn: "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha",
-                }))
-                .ok_or(io::ErrorKind::InvalidInput)?;
+            let auxc_prop = push(IpcoProp::AuxC(AuxCBox {
+                urn: "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha",
+            }))?;
 
-            ipma_entries.push(IpmaEntry {
-                item_id: alpha_image_id,
-                prop_ids: from_array([
-                    ispe_prop,
-                    av1c_alpha_prop | ESSENTIAL_BIT,
-                    auxc_prop,
-                    pixi_1,
-                ]),
-            });
+            match grid {
+                None => {
+                    image_items.push(av1_item(alpha_image_id, false));
+                    ipma_entries.push(IpmaEntry {
+                        item_id: alpha_image_id,
+                        prop_ids: from_array([
+                            ispe_prop,
+                            av1c_alpha_prop | ESSENTIAL_BIT,
+                            auxc_prop,
+                            pixi_1,
+                        ]),
+                    });
+                }
+                Some((_, descriptor)) => {
+                    image_items.push(InfeBox {
+                        id: alpha_image_id,
+                        typ: FourCC(*b"grid"),
+                        name: "",
+                        hidden: false,
+                    });
+                    ipma_entries.push(IpmaEntry {
+                        item_id: alpha_image_id,
+                        prop_ids: from_array([ispe_prop, auxc_prop, pixi_1]),
+                    });
+                    iloc_items.push(IlocItem {
+                        id: alpha_image_id,
+                        extents: [IlocExtent { data: descriptor }],
+                    });
+                    for id in alpha_tile_ids.clone() {
+                        image_items.push(av1_item(id, true));
+                        ipma_entries.push(IpmaEntry {
+                            item_id: id,
+                            prop_ids: from_array([
+                                tile_ispe_prop,
+                                av1c_alpha_prop | ESSENTIAL_BIT,
+                                pixi_1,
+                            ]),
+                        });
+                    }
+                    irefs.push(IrefEntryBox {
+                        from_id: alpha_image_id,
+                        to_ids: alpha_tile_ids.clone().collect(),
+                        typ: FourCC(*b"dimg"),
+                    });
+                }
+            }
 
             // Use interleaved color and alpha, with alpha first.
             // Makes it possible to display partial image.
+            let ids = if grid.is_some() {
+                alpha_tile_ids
+            } else {
+                alpha_image_id..alpha_image_id + 1
+            };
+            for (id, data) in ids.zip(alpha) {
+                iloc_items.push(IlocItem {
+                    id,
+                    extents: [IlocExtent { data }],
+                });
+            }
+        }
+
+        let ids = if grid.is_some() {
+            color_tile_ids
+        } else {
+            color_image_id..color_image_id + 1
+        };
+        for (id, data) in ids.zip(color) {
             iloc_items.push(IlocItem {
-                id: alpha_image_id,
-                extents: [IlocExtent { data: alpha_data }],
+                id,
+                extents: [IlocExtent { data }],
             });
         }
-        iloc_items.push(IlocItem {
-            id: color_image_id,
-            extents: [IlocExtent {
-                data: color_av1_data,
-            }],
-        });
+
+        // ipma must list items by increasing id; libavif (and so Android)
+        // rejects the file otherwise. Alpha grids interleave the ids above.
+        ipma_entries.sort_by_key(|e| e.item_id);
 
         Ok(AvifFile {
             ftyp: FtypBox {
                 major_brand: FourCC(*b"avif"),
                 minor_version: 0,
-                // No profile brand (MA1B/MA1A): rav1e writes level 31 and the
-                // default 4:4:4 output is High profile, so neither would be true.
+                // No profile brand (MA1B/MA1A): the default 4:4:4 output is
+                // High profile, and the level isn't always one they allow.
                 compatible_brands: [FourCC(*b"avif"), FourCC(*b"mif1"), FourCC(*b"miaf")]
                     .into_iter()
                     .collect(),
@@ -409,12 +561,54 @@ impl Aviffy {
         height: u32,
         depth_bits: u8,
     ) -> Vec<u8> {
+        let alpha = alpha_av1_data.as_ref().map(std::slice::from_ref);
         let mut file = self
-            .make_boxes(color_av1_data, alpha_av1_data, width, height, depth_bits)
+            .make_boxes(
+                std::slice::from_ref(&color_av1_data),
+                alpha,
+                None,
+                width,
+                height,
+                depth_bits,
+            )
             .unwrap();
         let mut out = Vec::new();
         file.write_to_vec(&mut out).unwrap();
         out
+    }
+
+    /// Like [`Self::to_vec`], for an image coded as a grid of tiles.
+    ///
+    /// `color_tiles` (and `alpha_tiles`) are the AV1 payloads of each tile in
+    /// row-major order, all of `layout`'s tile size. `width`/`height` is the
+    /// size of the whole image, which crops the right and bottom tiles.
+    pub fn to_vec_grid(
+        &self,
+        layout: GridLayout,
+        color_tiles: &[&[u8]],
+        alpha_tiles: Option<&[&[u8]]>,
+        width: u32,
+        height: u32,
+        depth_bits: u8,
+    ) -> io::Result<Vec<u8>> {
+        if !layout.covers(width, height) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "grid tiles don't cover the image exactly",
+            ));
+        }
+        let descriptor = layout.descriptor(width, height);
+        let mut file = self.make_boxes(
+            color_tiles,
+            alpha_tiles,
+            Some((layout, &descriptor)),
+            width,
+            height,
+            depth_bits,
+        )?;
+        let mut out = Vec::new();
+        file.write_to_vec(&mut out)?;
+        Ok(out)
     }
 
     /// `(false, false)` is 4:4:4
@@ -436,9 +630,18 @@ impl Aviffy {
     }
 
     /// Set exif metadata to be included in the AVIF file as a separate item.
+    /// Empty data means no Exif item.
     #[inline]
     pub fn set_exif(&mut self, exif: Vec<u8>) -> &mut Self {
-        self.exif = Some(exif);
+        self.exif = (!exif.is_empty()).then_some(exif);
+        self
+    }
+
+    /// AV1 level (`seq_level_idx`, 31 = no level) of the coded images; must
+    /// match their sequence headers. Defaults to 31.
+    #[inline]
+    pub fn set_level(&mut self, level_idx: u8) -> &mut Self {
+        self.level_idx = level_idx;
         self
     }
 

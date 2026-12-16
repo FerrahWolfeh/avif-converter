@@ -8,11 +8,10 @@ use log::{debug, trace};
 use rav1e::prelude::*;
 use rgb::{FromSlice, RGB, RGBA};
 
-use crate::encoders::avif::format::{constants, Aviffy};
+use crate::encoders::avif::format::{constants, Aviffy, GridLayout};
 use crate::image_file::ImageFile;
 
 use super::alpha::blurred_dirty_alpha;
-use super::error::Error;
 
 /// The newly-created image file + extra info FYI
 #[non_exhaustive]
@@ -28,6 +27,108 @@ pub struct EncodedImage {
 
 /// rav1e's superblock size for our configuration (no 128×128 superblocks).
 const SUPERBLOCK: usize = 64;
+
+/// Whether to split the image into a `grid` of separately coded tiles.
+///
+/// Many decoders, Android's among them, refuse a single AV1 image bigger than
+/// what their hardware handles (often AV1 level 5.1: 4096×2304-ish). Cameras
+/// and libavif store big images as a grid of smaller ones instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GridMode {
+    /// Always one AV1 image.
+    Off,
+    /// A grid only for images too big to be safe as one AV1 image.
+    #[default]
+    Auto,
+    /// A grid whenever the image is bigger than this many pixels on a side
+    /// (a multiple of 64); tiles are at most this big.
+    MaxTile(u32),
+}
+
+impl GridMode {
+    /// Longest side and area that still go out as one AV1 image in `Auto`.
+    /// The area is level 5.1's; the side keeps clear of decoders that only
+    /// take 4096 pixels in either direction.
+    const SAFE_SIDE: usize = 4096;
+    const SAFE_AREA: usize = 8_912_896;
+    /// Tile size `Auto` aims for.
+    const AUTO_TILE: u32 = 2048;
+
+    /// The tile layout for an image, or `None` for a single AV1 image.
+    fn layout(self, width: usize, height: usize) -> Option<GridLayout> {
+        let max_tile = match self {
+            Self::Off => return None,
+            Self::Auto => {
+                let fits =
+                    width.max(height) <= Self::SAFE_SIDE && width * height <= Self::SAFE_AREA;
+                if fits {
+                    return None;
+                }
+                Self::AUTO_TILE
+            }
+            Self::MaxTile(side) => side,
+        } as usize;
+        if width <= max_tile && height <= max_tile {
+            return None;
+        }
+        // As few tiles as the limit allows, then the smallest whole number of
+        // superblocks that still covers the side with that many: less padding.
+        let split = |len: usize| {
+            let tile = len
+                .div_ceil(len.div_ceil(max_tile))
+                .next_multiple_of(SUPERBLOCK);
+            (len.div_ceil(tile) as u32, tile as u32)
+        };
+        let (cols, tile_width) = split(width);
+        let (rows, tile_height) = split(height);
+        Some(GridLayout {
+            cols,
+            rows,
+            tile_width,
+            tile_height,
+        })
+    }
+}
+
+impl std::str::FromStr for GridMode {
+    type Err = String;
+
+    /// `off`, `auto` or a maximum tile side, e.g. `2048`.
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "off" => Ok(Self::Off),
+            "auto" => Ok(Self::Auto),
+            n => match n.parse::<u32>() {
+                Ok(side) if side >= 512 && side % SUPERBLOCK as u32 == 0 => Ok(Self::MaxTile(side)),
+                _ => Err(format!(
+                    "expected off, auto or a tile size (a multiple of 64, at least 512), got {s:?}"
+                )),
+            },
+        }
+    }
+}
+
+/// AV1 levels we pick from: `(seq_level_idx, max pixels, max width, max
+/// height, max tiles, max tile columns)`, from the AV1 spec's annex A.
+/// A still image has no rate limits that matter.
+const LEVELS: [(u8, usize, usize, usize, usize, usize); 7] = [
+    (0, 147_456, 2048, 1152, 8, 4),         // 2.0
+    (1, 278_784, 2816, 1584, 8, 4),         // 2.1
+    (4, 665_856, 4352, 2448, 16, 6),        // 3.0
+    (5, 1_065_024, 5504, 3096, 16, 6),      // 3.1
+    (8, 2_359_296, 6144, 3456, 32, 8),      // 4.0
+    (12, 8_912_896, 8192, 4352, 64, 8),     // 5.0
+    (16, 35_651_584, 16384, 8704, 128, 16), // 6.0
+];
+
+/// The lowest level for a `width`×`height` image, with its tile limits.
+/// `(31, ..)` (no level) when even 6.0 is too small.
+fn av1_level(width: usize, height: usize) -> (u8, usize, usize) {
+    LEVELS
+        .iter()
+        .find(|l| width * height <= l.1 && width <= l.2 && height <= l.3)
+        .map_or((31, 1024, 64), |l| (l.0, l.4, l.5))
+}
 
 /// Where one image is in its conversion. Shared with the UI: our own steps
 /// are set here and in the pipeline, rav1e's from inside the encoder.
@@ -118,6 +219,7 @@ pub struct Encoder {
     bit_depth: u8,
     /// Exif data
     exif: Vec<u8>,
+    grid: GridMode,
     progress: Option<Arc<EncodeProgress>>,
 }
 
@@ -133,6 +235,7 @@ impl Encoder {
             threads: crate::utils::sys_threads(0),
             bit_depth: 10,
             exif: vec![],
+            grid: GridMode::default(),
             progress: None,
         }
     }
@@ -197,6 +300,12 @@ impl Encoder {
         self
     }
 
+    #[must_use]
+    pub fn with_grid(mut self, grid: GridMode) -> Self {
+        self.grid = grid;
+        self
+    }
+
     pub fn with_exif_data(mut self, exif: Vec<u8>) -> Self {
         assert!(!exif.is_empty());
         self.exif = exif;
@@ -230,43 +339,41 @@ impl Encoder {
         let new_alpha = blurred_dirty_alpha(in_buffer);
         let buffer = new_alpha.as_ref().map(|b| b.as_ref()).unwrap_or(in_buffer);
 
-        let width = buffer.width();
-        let height = buffer.height();
+        let (width, height) = (buffer.width(), buffer.height());
+        let px = |x: usize, y: usize| buffer[(x, y)];
 
         match self.bit_depth {
-            8 => {
-                let planes = buffer.pixels().map(|px| rgb_to_8_bit_ycbcr(px.rgb()));
-                let alpha = buffer.pixels().map(|px| px.a);
-                self.encode_raw_planes(width, height, planes, Some(alpha))
-            }
-            10 | 12 => {
-                let planes = buffer
-                    .pixels()
-                    .map(|px| rgb_to_16_bit_ycbcr(px.rgb(), self.bit_depth));
-                let alpha = buffer
-                    .pixels()
-                    .map(|px| bitshift_16_bit(px.a, self.bit_depth));
-                self.encode_raw_planes(width, height, planes, Some(alpha))
-            }
+            8 => self.encode_raw_planes(
+                width,
+                height,
+                |x, y| rgb_to_8_bit_ycbcr(px(x, y).rgb()),
+                Some(|x, y| px(x, y).a),
+            ),
+            10 | 12 => self.encode_raw_planes(
+                width,
+                height,
+                |x, y| rgb_to_16_bit_ycbcr(px(x, y).rgb(), self.bit_depth),
+                Some(|x, y| bitshift_16_bit(px(x, y).a, self.bit_depth)),
+            ),
             _ => unimplemented!(),
         }
     }
 
-    fn encode_rgb(&self, in_buffer: Img<&[RGB<u8>]>) -> Result<EncodedImage> {
-        let bitmap = in_buffer.pixels();
-        let width = in_buffer.width();
-        let height = in_buffer.height();
+    fn encode_rgb(&self, buffer: Img<&[RGB<u8>]>) -> Result<EncodedImage> {
+        let (width, height) = (buffer.width(), buffer.height());
+        let px = |x: usize, y: usize| buffer[(x, y)];
+        let no_alpha = None::<fn(usize, usize) -> u8>;
 
         match self.bit_depth {
             8 => {
-                let planes = bitmap.map(rgb_to_8_bit_ycbcr);
-                self.encode_raw_planes(width, height, planes, None::<[_; 0]>)
+                self.encode_raw_planes(width, height, |x, y| rgb_to_8_bit_ycbcr(px(x, y)), no_alpha)
             }
-
-            10 | 12 => {
-                let planes = bitmap.map(|px| rgb_to_16_bit_ycbcr(px, self.bit_depth));
-                self.encode_raw_planes(width, height, planes, None::<[_; 0]>)
-            }
+            10 | 12 => self.encode_raw_planes(
+                width,
+                height,
+                |x, y| rgb_to_16_bit_ycbcr(px(x, y), self.bit_depth),
+                None::<fn(usize, usize) -> u16>,
+            ),
             _ => unimplemented!(),
         }
     }
@@ -320,13 +427,15 @@ impl Encoder {
         pixel_alpha.iter().any(|px| px != &255)
     }
 
+    /// Encodes the image, as one AV1 image or a grid of them. `color` and
+    /// `alpha` give the pixel at `(x, y)`, inside `width`×`height`.
     #[inline(never)]
     fn encode_raw_planes<P: Pixel + Default>(
         &self,
         width: usize,
         height: usize,
-        planes: impl IntoIterator<Item = [P; 3]> + Send,
-        alpha: Option<impl IntoIterator<Item = P> + Send>,
+        color: impl Fn(usize, usize) -> [P; 3],
+        alpha: Option<impl Fn(usize, usize) -> P>,
     ) -> Result<EncodedImage> {
         let color_description = Some(ColorDescription {
             transfer_characteristics: TransferCharacteristics::SRGB,
@@ -334,78 +443,125 @@ impl Encoder {
             matrix_coefficients: MatrixCoefficients::BT601,
         });
 
+        let grid = self.grid.layout(width, height);
+        let (tile_width, tile_height, cols, rows) = match grid {
+            Some(g) => (
+                g.tile_width as usize,
+                g.tile_height as usize,
+                g.cols as usize,
+                g.rows as usize,
+            ),
+            None => (width, height, 1, 1),
+        };
+        let level = av1_level(tile_width, tile_height);
+
         let threads = self.threads;
-        trace!("Initializing encoder with {threads} threads.");
+        trace!("Initializing encoder with {threads} threads, {cols}×{rows} tiles.");
 
         // Set the total up front so the bar doesn't fall back when alpha starts.
         let progress = self.progress.as_ref().map(|p| {
-            let superblocks = width.div_ceil(SUPERBLOCK) * height.div_ceil(SUPERBLOCK);
+            let superblocks =
+                tile_width.div_ceil(SUPERBLOCK) * tile_height.div_ceil(SUPERBLOCK) * cols * rows;
             let encodes = if alpha.is_some() { 2 } else { 1 };
             p.total.store(superblocks * encodes, Ordering::Relaxed);
             p.step.store(EncodeProgress::ENCODING, Ordering::Relaxed);
             Arc::clone(&p.frame)
         });
 
+        let config = |quantizer: u8, chroma_sampling, color_description| Av1EncodeConfig {
+            width: tile_width,
+            height: tile_height,
+            bit_depth: self.bit_depth.into(),
+            quantizer: quantizer.into(),
+            speed: SpeedTweaks::from_my_preset(self.speed, quantizer),
+            threads,
+            level,
+            chroma_sampling,
+            color_description,
+            progress: progress.clone(),
+        };
+        // Tile origins in row-major order. Tiles past the right or bottom edge
+        // repeat the edge pixels; the grid crops them away.
+        let origins = || {
+            (0..rows).flat_map(move |r| (0..cols).map(move |c| (c * tile_width, r * tile_height)))
+        };
+        let clamp = |(x0, y0): (usize, usize), x: usize, y: usize| {
+            ((x0 + x).min(width - 1), (y0 + y).min(height - 1))
+        };
+
         trace!("Encoding color channel");
+        let color_config = config(self.quantizer, ChromaSampling::Cs444, color_description);
+        let color_tiles = origins()
+            .map(|origin| {
+                encode_to_av1::<P>(&color_config, |frame| {
+                    init_frame_color(tile_width, tile_height, frame, |x, y| {
+                        let (x, y) = clamp(origin, x, y);
+                        color(x, y)
+                    })
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
 
-        let color = encode_to_av1::<P>(
-            &Av1EncodeConfig {
-                width,
-                height,
-                bit_depth: self.bit_depth.into(),
-                quantizer: self.quantizer.into(),
-                speed: SpeedTweaks::from_my_preset(self.speed, self.quantizer),
-                threads,
-                chroma_sampling: ChromaSampling::Cs444,
-                color_description,
-                progress: progress.clone(),
-            },
-            move |frame| init_frame_color(width, height, planes, frame),
-        );
+        let alpha_tiles = match &alpha {
+            Some(alpha) => {
+                trace!("Encoding alpha channel");
+                let alpha_config = config(self.alpha_quantizer, ChromaSampling::Cs400, None);
+                let tiles = origins()
+                    .map(|origin| {
+                        encode_to_av1::<P>(&alpha_config, |frame| {
+                            init_frame_alpha_pix(tile_width, tile_height, frame, |x, y| {
+                                let (x, y) = clamp(origin, x, y);
+                                alpha(x, y)
+                            })
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Some(tiles)
+            }
+            None => None,
+        };
 
-        let alpha = alpha.map(|alpha| {
-            trace!("Encoding alpha channel");
-            encode_to_av1::<P>(
-                &Av1EncodeConfig {
-                    width,
-                    height,
-                    bit_depth: self.bit_depth.into(),
-                    quantizer: self.alpha_quantizer.into(),
-                    speed: SpeedTweaks::from_my_preset(self.speed, self.alpha_quantizer),
-                    threads,
-                    chroma_sampling: ChromaSampling::Cs400,
-                    color_description: None,
-                    progress,
-                },
-                |frame| init_frame_alpha_pix(width, height, alpha, frame),
-            )
-        });
-
-        let (color, alpha) = (color?, alpha.transpose()?);
         if let Some(p) = &self.progress {
             p.step.store(EncodeProgress::PACKAGING, Ordering::Relaxed);
         }
 
-        let avif_file = Aviffy::new()
+        let mut aviffy = Aviffy::new();
+        aviffy
             .matrix_coefficients(constants::MatrixCoefficients::Bt601)
             .premultiplied_alpha(false)
             .set_color_primaries(constants::ColorPrimaries::Bt709)
             .set_transfer_characteristics(constants::TransferCharacteristics::Srgb)
-            .set_exif(self.exif.clone())
-            .to_vec(
-                &color,
-                alpha.as_deref(),
+            .set_level(level.0)
+            .set_exif(self.exif.clone());
+
+        fn slices(tiles: &[Vec<u8>]) -> Vec<&[u8]> {
+            tiles.iter().map(Vec::as_slice).collect()
+        }
+        let color_slices = slices(&color_tiles);
+        let alpha_slices = alpha_tiles.as_deref().map(slices);
+        let avif_file = match grid {
+            Some(layout) => aviffy.to_vec_grid(
+                layout,
+                &color_slices,
+                alpha_slices.as_deref(),
                 width as u32,
                 height as u32,
                 self.bit_depth,
-            );
-        let color_byte_size = color.len();
-        let alpha_byte_size = alpha.as_ref().map_or(0, |a| a.len());
+            )?,
+            None => aviffy.to_vec(
+                color_slices[0],
+                alpha_slices.as_ref().map(|a| a[0]),
+                width as u32,
+                height as u32,
+                self.bit_depth,
+            ),
+        };
+        let byte_size = |tiles: &[Vec<u8>]| tiles.iter().map(Vec::len).sum();
 
         Ok(EncodedImage {
             avif_file,
-            _color_byte_size: color_byte_size,
-            _alpha_byte_size: alpha_byte_size,
+            _color_byte_size: byte_size(&color_tiles),
+            _alpha_byte_size: alpha_tiles.as_deref().map_or(0, byte_size),
         })
     }
 }
@@ -614,6 +770,8 @@ struct Av1EncodeConfig {
     pub speed: SpeedTweaks,
     /// 0 means num_cpus
     pub threads: usize,
+    /// From [`av1_level`]: `(seq_level_idx, max tiles, max tile columns)`.
+    pub level: (u8, usize, usize),
     pub chroma_sampling: ChromaSampling,
     pub color_description: Option<ColorDescription>,
     pub progress: Option<Arc<FrameProgress>>,
@@ -622,10 +780,11 @@ struct Av1EncodeConfig {
 fn rav1e_config(p: &Av1EncodeConfig) -> Config {
     // AV1 needs all the CPU power you can give it,
     // except when it'd create inefficiently tiny tiles
-    let tiles = {
-        let threads = p.threads;
-        threads.min((p.width * p.height) / (p.speed.min_tile_size as usize).pow(2))
-    };
+    let tiles = p
+        .threads
+        .min((p.width * p.height) / (p.speed.min_tile_size as usize).pow(2));
+    let (level_idx, max_tiles, max_cols) = p.level;
+    let (tile_cols, tile_rows) = tile_split(p.width, p.height, tiles.min(max_tiles), max_cols);
     let speed_settings = p.speed.speed_settings();
     let cfg = Config::new().with_encoder_config(EncoderConfig {
         width: p.width,
@@ -651,45 +810,61 @@ fn rav1e_config(p: &Av1EncodeConfig) -> Config {
         min_quantizer: p.quantizer as _,
         bitrate: 0,
         tune: Tune::Psychovisual,
-        tile_cols: 0,
-        tile_rows: 0,
-        tiles,
+        tile_cols,
+        tile_rows,
+        tiles: 0,
         film_grain_params: None,
-        level_idx: None,
+        level_idx: Some(level_idx),
         speed_settings,
         progress: p.progress.clone(),
     });
     cfg.with_threads(p.threads)
 }
 
+/// Up to `target` AV1 tiles (rav1e's own, inside one image) as `(columns,
+/// rows)`, powers of two, splitting the longer side of the tiles first. Kept
+/// within the level's tile limits; rav1e's own split ignores them.
+fn tile_split(width: usize, height: usize, target: usize, max_cols: usize) -> (usize, usize) {
+    let (mut cols, mut rows) = (1, 1);
+    while cols * rows * 2 <= target {
+        let can_split_cols = cols * 2 <= max_cols && width / (cols * 2) >= SUPERBLOCK;
+        let can_split_rows = height / (rows * 2) >= SUPERBLOCK;
+        if can_split_cols && (width / cols >= height / rows || !can_split_rows) {
+            cols *= 2;
+        } else if can_split_rows {
+            rows *= 2;
+        } else {
+            break;
+        }
+    }
+    (cols, rows)
+}
+
 fn init_frame_color<P: Pixel + Default>(
     width: usize,
     height: usize,
-    planes: impl IntoIterator<Item = [P; 3]> + Send,
     frame: &mut Frame<P>,
+    px: impl Fn(usize, usize) -> [P; 3],
 ) -> Result<()> {
     let mut f = frame.planes.iter_mut();
-    let mut planes = planes.into_iter();
 
     // it doesn't seem to be necessary to fill padding area
     let mut y = f.next().unwrap().mut_slice(Default::default());
     let mut u = f.next().unwrap().mut_slice(Default::default());
     let mut v = f.next().unwrap().mut_slice(Default::default());
 
-    for ((y, u), v) in y
+    for (row, ((y, u), v)) in y
         .rows_iter_mut()
         .zip(u.rows_iter_mut())
         .zip(v.rows_iter_mut())
         .take(height)
+        .enumerate()
     {
         let y = &mut y[..width];
         let u = &mut u[..width];
         let v = &mut v[..width];
-        for ((y, u), v) in y.iter_mut().zip(u).zip(v) {
-            let px = planes.next().ok_or(Error::TooFewPixels)?;
-            *y = px[0];
-            *u = px[1];
-            *v = px[2];
+        for (col, ((y, u), v)) in y.iter_mut().zip(u).zip(v).enumerate() {
+            [*y, *u, *v] = px(col, row);
         }
     }
     Ok(())
@@ -698,16 +873,14 @@ fn init_frame_color<P: Pixel + Default>(
 fn init_frame_alpha_pix<P: Pixel + Default>(
     width: usize,
     height: usize,
-    planes: impl IntoIterator<Item = P> + Send,
     frame: &mut Frame<P>,
+    px: impl Fn(usize, usize) -> P,
 ) -> Result<()> {
     let mut y = frame.planes[0].mut_slice(Default::default());
-    let mut planes = planes.into_iter();
 
-    for y in y.rows_iter_mut().take(height) {
-        let y = &mut y[..width];
-        for y in y.iter_mut() {
-            *y = planes.next().ok_or(Error::TooFewPixels)?;
+    for (row, y) in y.rows_iter_mut().take(height).enumerate() {
+        for (col, y) in y[..width].iter_mut().enumerate() {
+            *y = px(col, row);
         }
     }
     Ok(())
@@ -750,6 +923,40 @@ fn encode_to_av1<P: Pixel>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grid_layouts() {
+        let layout = |mode: GridMode, w, h| {
+            mode.layout(w, h)
+                .map(|g| (g.cols, g.rows, g.tile_width, g.tile_height))
+        };
+        // Fits as one image: no grid.
+        assert_eq!(layout(GridMode::Auto, 4096, 2048), None);
+        assert_eq!(layout(GridMode::Off, 20000, 20000), None);
+        // The ComfyUI upscale Android refused.
+        assert_eq!(layout(GridMode::Auto, 4352, 5760), Some((3, 3, 1472, 1920)));
+        assert_eq!(
+            layout(GridMode::MaxTile(512), 1300, 700),
+            Some((3, 2, 448, 384))
+        );
+        // No tile may lie wholly outside the image.
+        for w in (513..6000).step_by(37) {
+            let (cols, _, tile, _) = layout(GridMode::MaxTile(512), w, 64).unwrap();
+            assert!(tile <= 512 && cols * tile >= w as u32 && (cols - 1) * tile < w as u32);
+        }
+    }
+
+    #[test]
+    fn levels_and_tile_limits() {
+        assert_eq!(av1_level(1472, 1920).0, 12); // 5.0
+        assert_eq!(av1_level(4352, 5760).0, 16); // 6.0
+        assert_eq!(av1_level(64, 48).0, 0); // 2.0
+        assert_eq!(av1_level(40000, 100).0, 31);
+        // Level 5.0 allows 8 tile columns; rav1e alone would give a wide
+        // image more.
+        assert_eq!(tile_split(8192, 1024, 64, 8), (8, 8));
+        assert_eq!(tile_split(1300, 700, 1, 8), (1, 1));
+    }
 
     /// The superblock count we compute must match the ticks rav1e makes,
     /// or the progress bar would stop short or overshoot.
@@ -798,6 +1005,20 @@ mod tests {
                 progress.superblocks(),
                 (2 * sbs, 2 * sbs),
                 "colour + alpha, speed {speed}"
+            );
+
+            // 2×1 grid of 320×384 tiles (padded past the 520×330 image).
+            let grid_sbs = 2 * 5 * 6;
+            let progress = Arc::new(EncodeProgress::default());
+            encoder()
+                .with_grid(GridMode::MaxTile(512))
+                .with_progress(Arc::clone(&progress))
+                .encode_rgba(Img::new(&rgba[..], w, h))
+                .unwrap();
+            assert_eq!(
+                progress.superblocks(),
+                (2 * grid_sbs, 2 * grid_sbs),
+                "grid, colour + alpha, speed {speed}"
             );
         }
     }
