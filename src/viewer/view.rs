@@ -35,6 +35,19 @@ enum Mode {
     Difference,
 }
 
+/// How the window looks at the image: kept when the next image is the same
+/// source (a live encode becoming its file), so the view does not jump.
+#[derive(Clone)]
+pub(super) struct View {
+    original: PathBuf,
+    mode: Mode,
+    flipped: bool,
+    split: f32,
+    gain: f32,
+    zoom: f32,
+    pan: Vec2,
+}
+
 pub(super) struct Compare {
     original: Shown,
     encoded: Shown,
@@ -149,7 +162,8 @@ impl Tiles {
 }
 
 impl Compare {
-    pub(super) fn new(ctx: &egui::Context, loaded: Loaded) -> Compare {
+    /// `previous`: the view of the image shown before, if any.
+    pub(super) fn new(ctx: &egui::Context, loaded: Loaded, previous: Option<&View>) -> Compare {
         let shown = |side: Side| Shown {
             tiles: Tiles::upload(ctx, &side.name, &side.image),
             side,
@@ -163,13 +177,16 @@ impl Compare {
             },
         );
         let width = loaded.original.image.width() as f32;
-        Compare {
+        // An encode in progress opens on the encode alone; the comparisons
+        // are a key away.
+        let live = loaded.live.is_some();
+        let mut compare = Compare {
             original: shown(loaded.original),
             encoded: shown(loaded.encoded),
             difference: None,
             checker,
-            mode: Mode::Slider,
-            flipped: false,
+            mode: if live { Mode::Flip } else { Mode::Slider },
+            flipped: live,
             split: width / 2.0,
             gain: 4.0,
             zoom: 1.0,
@@ -179,6 +196,28 @@ impl Compare {
             score: Score::None,
             canvas: Rect::NOTHING,
             live: loaded.live,
+        };
+        if let Some(view) = previous.filter(|v| v.original == compare.original.side.path) {
+            compare.mode = view.mode;
+            compare.flipped = view.flipped;
+            compare.split = view.split;
+            compare.gain = view.gain;
+            compare.zoom = view.zoom;
+            compare.pan = view.pan;
+            compare.fit = false;
+        }
+        compare
+    }
+
+    pub(super) fn view(&self) -> View {
+        View {
+            original: self.original.side.path.clone(),
+            mode: self.mode,
+            flipped: self.flipped,
+            split: self.split,
+            gain: self.gain,
+            zoom: self.zoom,
+            pan: self.pan,
         }
     }
 
@@ -587,7 +626,9 @@ mod tests {
             events,
             ..Default::default()
         };
-        let _ = ctx.run_ui(input, |ui| compare.ui(ui));
+        ctx.run_ui(input, |ui| compare.ui(ui))
+            .textures_delta
+            .clear();
     }
 
     fn button(pos: Pos2, pressed: bool) -> Event {
@@ -626,7 +667,7 @@ mod tests {
         let b = RgbaImage::from_fn(w, h, |x, _| image::Rgba([(x % 256) as u8, 10, 0, 255]));
         let ctx = egui::Context::default();
         let mut c = None;
-        let _ = ctx.run_ui(RawInput::default(), |ui| {
+        ctx.run_ui(RawInput::default(), |ui| {
             c = Some(Compare::new(
                 ui.ctx(),
                 Loaded {
@@ -634,8 +675,11 @@ mod tests {
                     encoded: side(b.clone()),
                     live: None,
                 },
+                None,
             ))
-        });
+        })
+        .textures_delta
+        .clear();
         let mut c = c.unwrap();
         frame(&ctx, &mut c, vec![]);
 
@@ -750,7 +794,7 @@ mod tests {
         assert!(live.watch_full().is_none());
         let ctx = egui::Context::default();
         let mut c = None;
-        let _ = ctx.run_ui(RawInput::default(), |ui| {
+        ctx.run_ui(RawInput::default(), |ui| {
             let blank = RgbaImage::from_pixel(w as u32, h as u32, image::Rgba([24, 24, 24, 255]));
             c = Some(Compare::new(
                 ui.ctx(),
@@ -759,9 +803,14 @@ mod tests {
                     encoded: side(blank),
                     live: Some(live.clone()),
                 },
+                None,
             ))
-        });
+        })
+        .textures_delta
+        .clear();
         let mut c = c.unwrap();
+        // A live encode opens on the encode alone.
+        assert!(c.mode == Mode::Flip && c.flipped);
         let avif = Encoder::new()
             .with_quality(80.)
             .with_speed(10)

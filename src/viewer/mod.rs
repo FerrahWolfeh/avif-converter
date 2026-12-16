@@ -16,7 +16,7 @@ use image::RgbaImage;
 
 use crate::core::preview::LivePreview;
 use crate::image_file::ImageFile;
-use view::Compare;
+use view::{Compare, View};
 
 /// What to show.
 #[derive(Debug, Clone)]
@@ -148,7 +148,7 @@ fn run_window(request: Request, requests: Option<Arc<Mutex<Receiver<Request>>>>)
             }
             Ok(Box::new(ViewerApp {
                 requests,
-                state: State::load(&cc.egui_ctx, request),
+                state: State::load(&cc.egui_ctx, request, None),
             }))
         }),
     )
@@ -164,6 +164,8 @@ enum State {
     Loading {
         title: String,
         rx: Receiver<Result<Loaded>>,
+        /// The view of what was shown before, to keep.
+        previous: Option<View>,
     },
     Ready(Box<Compare>),
     Failed(String),
@@ -171,7 +173,7 @@ enum State {
 
 impl State {
     /// Starts loading `request` on another thread.
-    fn load(ctx: &egui::Context, request: Request) -> State {
+    fn load(ctx: &egui::Context, request: Request, previous: Option<View>) -> State {
         let (tx, rx) = channel();
         let title = request.title();
         let ctx = ctx.clone();
@@ -179,7 +181,11 @@ impl State {
             let _ = tx.send(Loaded::load(&request));
             ctx.request_repaint();
         });
-        State::Loading { title, rx }
+        State::Loading {
+            title,
+            rx,
+            previous,
+        }
     }
 }
 
@@ -197,14 +203,21 @@ impl eframe::App for ViewerApp {
                 request.title()
             )));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            self.state = State::load(&ctx, request);
+            let previous = match &self.state {
+                State::Ready(compare) => Some(compare.view()),
+                State::Loading { previous, .. } => previous.clone(),
+                State::Failed(_) => None,
+            };
+            self.state = State::load(&ctx, request, previous);
         }
 
-        if let State::Loading { rx, .. } = &self.state {
+        if let State::Loading { rx, previous, .. } = &self.state {
             if let Ok(loaded) = rx.try_recv() {
                 set_showing(loaded.as_ref().ok().and_then(|l| l.live.as_ref()));
                 self.state = match loaded {
-                    Ok(loaded) => State::Ready(Box::new(Compare::new(&ctx, loaded))),
+                    Ok(loaded) => {
+                        State::Ready(Box::new(Compare::new(&ctx, loaded, previous.as_ref())))
+                    }
                     Err(e) => State::Failed(format!("{e:#}")),
                 };
             }
