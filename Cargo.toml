@@ -54,3 +54,8 @@ ssimulacra2 = "0.5.1"
 [profile.release]
 lto = false
 opt-level = 3
+
+# rav1e with a small patch for per-superblock progress (see vendor/rav1e,
+# changes marked "avif-converter:"). Vendored from crates.io 0.8.1.
+[patch.crates-io]
+rav1e = { path = "vendor/rav1e" }
