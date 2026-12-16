@@ -772,52 +772,13 @@ where
 }
 
 pub trait BCodeWriter {
-  fn recenter_nonneg(&mut self, r: u16, v: u16) -> u16;
-  fn recenter_finite_nonneg(&mut self, n: u16, r: u16, v: u16) -> u16;
   /// # Errors
   ///
   /// - Returns `std::io::Error` if the writer cannot be written to.
   fn write_quniform(&mut self, n: u16, v: u16) -> Result<(), std::io::Error>;
-  /// # Errors
-  ///
-  /// - Returns `std::io::Error` if the writer cannot be written to.
-  fn write_subexpfin(
-    &mut self, n: u16, k: u16, v: u16,
-  ) -> Result<(), std::io::Error>;
-  /// # Errors
-  ///
-  /// - Returns `std::io::Error` if the writer cannot be written to.
-  fn write_refsubexpfin(
-    &mut self, n: u16, k: u16, r: i16, v: i16,
-  ) -> Result<(), std::io::Error>;
-  /// # Errors
-  ///
-  /// - Returns `std::io::Error` if the writer cannot be written to.
-  fn write_s_refsubexpfin(
-    &mut self, n: u16, k: u16, r: i16, v: i16,
-  ) -> Result<(), std::io::Error>;
 }
 
 impl<W: io::Write> BCodeWriter for BitWriter<W, BigEndian> {
-  fn recenter_nonneg(&mut self, r: u16, v: u16) -> u16 {
-    /* Recenters a non-negative literal v around a reference r */
-    if v > (r << 1) {
-      v
-    } else if v >= r {
-      (v - r) << 1
-    } else {
-      ((r - v) << 1) - 1
-    }
-  }
-  fn recenter_finite_nonneg(&mut self, n: u16, r: u16, v: u16) -> u16 {
-    /* Recenters a non-negative literal v in [0, n-1] around a
-    reference r also in [0, n-1] */
-    if (r << 1) <= n {
-      self.recenter_nonneg(r, v)
-    } else {
-      self.recenter_nonneg(n - 1 - r, n - 1 - v)
-    }
-  }
   fn write_quniform(&mut self, n: u16, v: u16) -> Result<(), std::io::Error> {
     if n > 1 {
       let l = 16 - n.leading_zeros() as u8;
@@ -831,49 +792,6 @@ impl<W: io::Write> BCodeWriter for BitWriter<W, BigEndian> {
     } else {
       Ok(())
     }
-  }
-  fn write_subexpfin(
-    &mut self, n: u16, k: u16, v: u16,
-  ) -> Result<(), std::io::Error> {
-    /* Finite subexponential code that codes a symbol v in [0, n-1] with parameter k */
-    let mut i = 0;
-    let mut mk = 0;
-    loop {
-      let b = if i > 0 { k + i - 1 } else { k };
-      let a = 1 << b;
-      if n <= mk + 3 * a {
-        return self.write_quniform(n - mk, v - mk);
-      } else {
-        let t = v >= mk + a;
-        self.write_bit(t)?;
-        if t {
-          i += 1;
-          mk += a;
-        } else {
-          return self.write_var(b as u32, v - mk);
-        }
-      }
-    }
-  }
-  fn write_refsubexpfin(
-    &mut self, n: u16, k: u16, r: i16, v: i16,
-  ) -> Result<(), std::io::Error> {
-    /* Finite subexponential code that codes a symbol v in [0, n-1] with
-    parameter k based on a reference ref also in [0, n-1].
-    Recenters symbol around r first and then uses a finite subexponential code. */
-    let recentered_v = self.recenter_finite_nonneg(n, r as u16, v as u16);
-    self.write_subexpfin(n, k, recentered_v)
-  }
-  fn write_s_refsubexpfin(
-    &mut self, n: u16, k: u16, r: i16, v: i16,
-  ) -> Result<(), std::io::Error> {
-    /* Signed version of the above function */
-    self.write_refsubexpfin(
-      (n << 1) - 1,
-      k,
-      r + (n - 1) as i16,
-      v + (n - 1) as i16,
-    )
   }
 }
 

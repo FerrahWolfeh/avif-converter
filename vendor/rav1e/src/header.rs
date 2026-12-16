@@ -27,7 +27,6 @@ use bitstream_io::{BigEndian, BitWrite, BitWriter, LittleEndian};
 
 use std::io;
 
-pub const PRIMARY_REF_NONE: u32 = 7;
 pub const ALL_REF_FRAMES_MASK: u32 = (1 << REF_FRAMES) - 1;
 
 
@@ -714,16 +713,10 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
     self.write_bit(fi.enable_segmentation)?;
 
     if segmentation.enabled {
-      if fi.primary_ref_frame == PRIMARY_REF_NONE {
-        assert!(segmentation.update_map);
-        assert!(segmentation.update_data);
-      } else {
-        self.write_bit(segmentation.update_map)?;
-        if segmentation.update_map {
-          self.write_bit(false)?; /* Without using temporal prediction */
-        }
-        self.write_bit(segmentation.update_data)?;
-      }
+      // Key frames have no primary reference frame, so the map and data
+      // are always updated and not signalled.
+      assert!(segmentation.update_map);
+      assert!(segmentation.update_data);
       if segmentation.update_data {
         for i in 0..8 {
           for j in 0..SegLvl::SEG_LVL_MAX as usize {

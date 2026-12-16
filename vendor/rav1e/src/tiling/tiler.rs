@@ -11,7 +11,6 @@ use super::*;
 
 use crate::context::*;
 use crate::encoder::*;
-use crate::me::WriteGuardMEStats;
 use crate::util::*;
 
 use std::iter::FusedIterator;
@@ -174,8 +173,13 @@ impl TilingInfo {
   ) -> TileContextIterMut<'a, T> {
     let afs = fs as *mut _;
     let afb = fb as *mut _;
-    let frame_me_stats = fs.frame_me_stats.write().expect("poisoned lock");
-    TileContextIterMut { ti: *self, fs: afs, fb: afb, next: 0, frame_me_stats }
+    TileContextIterMut {
+      ti: *self,
+      fs: afs,
+      fb: afb,
+      next: 0,
+      phantom: std::marker::PhantomData,
+    }
   }
 }
 
@@ -190,7 +194,7 @@ pub struct TileContextIterMut<'a, T: Pixel> {
   ti: TilingInfo,
   fs: *mut FrameState<T>,
   fb: *mut FrameBlocks,
-  frame_me_stats: WriteGuardMEStats<'a>,
+  phantom: std::marker::PhantomData<(&'a mut FrameState<T>, &'a mut FrameBlocks)>,
   next: usize,
 }
 
@@ -207,12 +211,6 @@ impl<'a, T: Pixel> Iterator for TileContextIterMut<'a, T> {
           // The dimensions must be configured correctly to ensure
           // the tiles do not overlap.
           let fs = unsafe { &mut *self.fs };
-          // SAFETY: ditto
-          let frame_me_stats = unsafe {
-            let len = self.frame_me_stats.len();
-            let ptr = self.frame_me_stats.as_mut_ptr();
-            std::slice::from_raw_parts_mut(ptr, len)
-          };
           let sbo = PlaneSuperBlockOffset(SuperBlockOffset {
             x: tile_col * self.ti.tile_width_sb,
             y: tile_row * self.ti.tile_height_sb,
@@ -229,7 +227,6 @@ impl<'a, T: Pixel> Iterator for TileContextIterMut<'a, T> {
             self.ti.sb_size_log2,
             width,
             height,
-            frame_me_stats,
           )
         },
         tb: {
@@ -371,7 +368,14 @@ pub mod test {
     sequence.enable_large_lru = false;
     let frame_rate = 1.0;
     let fi = FrameInvariants::new(config, Arc::new(sequence));
-    let fs = FrameState::new(&fi);
+    let fs = FrameState::new_with_frame(
+      &fi,
+      Arc::new(<crate::frame::Frame<u16> as crate::frame::FrameAlloc>::new(
+        fi.width,
+        fi.height,
+        fi.sequence.chroma_sampling,
+      )),
+    );
     let fb = FrameBlocks::new(fi.w_in_b, fi.h_in_b);
 
     (fi, fs, fb, frame_rate)
@@ -728,48 +732,6 @@ pub mod test {
     );
   }
 
-  #[test]
-  fn test_tile_motion_vectors_write() {
-    let (fi, mut fs, mut fb, frame_rate) = setup(160, 144);
-
-    {
-      // 4x4 tiles requested, will actually get 3x3 tiles
-      let ti = TilingInfo::from_target_tiles(
-        fi.sb_size_log2(),
-        fi.width,
-        fi.height,
-        frame_rate,
-        2,
-        2,
-        false,
-      );
-      let iter = ti.tile_iter_mut(&mut fs, &mut fb);
-      let mut tile_states = iter.map(|ctx| ctx.ts).collect::<Vec<_>>();
-
-      {
-        // block (8, 5) of the top-left tile (of the first ref frame)
-        let me_stats = &mut tile_states[0].me_stats[0];
-        me_stats[5][8].mv = MotionVector { col: 42, row: 38 };
-        println!("{:?}", me_stats[5][8].mv);
-      }
-
-      {
-        // block (4, 2) of the middle-right tile (of ref frame 2)
-        let me_stats = &mut tile_states[5].me_stats[2];
-        me_stats[2][3].mv = MotionVector { col: 2, row: 14 };
-      }
-    }
-
-    // check that writes on tiled views affected the underlying motion vectors
-
-    let me_stats = &fs.frame_me_stats.read().unwrap()[0];
-    assert_eq!(MotionVector { col: 42, row: 38 }, me_stats[5][8].mv);
-
-    let me_stats = &fs.frame_me_stats.read().unwrap()[2];
-    let mix = (128 >> MI_SIZE_LOG2) + 3;
-    let miy = (64 >> MI_SIZE_LOG2) + 2;
-    assert_eq!(MotionVector { col: 2, row: 14 }, me_stats[miy][mix].mv);
-  }
 
   #[test]
   fn test_tile_blocks_write() {

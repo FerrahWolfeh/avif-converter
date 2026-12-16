@@ -12,6 +12,11 @@ Changes are marked `avif-converter:` in the code. In short:
   serde and wasm support, the debug dumps (`dump_lookahead_data`,
   `desync_finder`, `check_asm`), the encode/decode tests against
   libaom/dav1d, fuzzing, and the ARM assembly (aarch64 uses the Rust code).
+- Removed the video encoder: `Context` encodes exactly one key frame with
+  a reduced still picture header. Gone are the lookahead, scene detection,
+  rate control, temporal RDO, film grain, HDR metadata, reference frames,
+  motion estimation and compensation, the inter mode decision, and their
+  assembly (SAD, MC).
 - Added: per-superblock progress, a live preview hook, and parallel CDEF,
   deblocking and frame setup.
 

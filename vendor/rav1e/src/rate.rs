@@ -15,8 +15,6 @@ use crate::api::color::ChromaSampling;
 use crate::quantize::{ac_q, dc_q, select_ac_qi, select_dc_qi};
 use crate::util::{bexp64, blog64, q57};
 
-pub const FRAME_SUBTYPE_I: usize = 0;
-pub const FRAME_SUBTYPE_P: usize = 1;
 
 // The scale of AV1 quantizer tables (relative to the pixel domain), i.e., Q3.
 pub(crate) const QSCALE: i32 = 3;

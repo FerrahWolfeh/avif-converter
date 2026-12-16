@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::mem::MaybeUninit;
 use std::sync::Arc;
-use std::{fmt, io, mem};
+use std::{io, mem};
 
 use arg_enum_proc_macro::ArgEnum;
 use arrayvec::*;
@@ -27,8 +27,7 @@ use crate::ec::*;
 use crate::frame::*;
 use crate::header::*;
 use crate::lrf::*;
-use crate::mc::{FilterMode, MotionVector};
-use crate::me::*;
+use crate::mc::MotionVector;
 use crate::partition::PartitionType::*;
 use crate::partition::*;
 use crate::predict::{
@@ -36,7 +35,7 @@ use crate::predict::{
 };
 use crate::quantize::*;
 use crate::rate::{
-  QuantizerParameters, FRAME_SUBTYPE_I, FRAME_SUBTYPE_P, QSCALE,
+  QuantizerParameters, QSCALE,
 };
 use crate::rdo::*;
 use crate::segmentation::*;
@@ -68,34 +67,6 @@ const MAX_NUM_OPERATING_POINTS: usize =
 /// Size of blocks for the importance computation, in pixels.
 pub const IMPORTANCE_BLOCK_SIZE: usize =
   1 << (IMPORTANCE_BLOCK_TO_BLOCK_SHIFT + BLOCK_TO_PLANE_SHIFT);
-
-#[derive(Debug, Clone)]
-pub struct ReferenceFrame<T: Pixel> {
-  pub order_hint: u32,
-  pub width: u32,
-  pub height: u32,
-  pub render_width: u32,
-  pub render_height: u32,
-  pub frame: Arc<Frame<T>>,
-  pub input_hres: Arc<Plane<T>>,
-  pub input_qres: Arc<Plane<T>>,
-  pub cdfs: CDFContext,
-  pub frame_me_stats: RefMEStats,
-  pub output_frameno: u64,
-  pub segmentation: SegmentationState,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct ReferenceFramesSet<T: Pixel> {
-  pub frames: [Option<Arc<ReferenceFrame<T>>>; REF_FRAMES],
-  pub deblock: [DeblockState; REF_FRAMES],
-}
-
-impl<T: Pixel> ReferenceFramesSet<T> {
-  pub fn new() -> Self {
-    Self { frames: Default::default(), deblock: Default::default() }
-  }
-}
 
 #[derive(
   ArgEnum, Copy, Clone, Debug, PartialEq, Eq, Default,
@@ -331,8 +302,6 @@ impl Sequence {
 pub struct FrameState<T: Pixel> {
   pub sb_size_log2: usize,
   pub input: Arc<Frame<T>>,
-  pub input_hres: Arc<Plane<T>>, // half-resolution version of input luma
-  pub input_qres: Arc<Plane<T>>, // quarter-resolution version of input luma
   pub rec: Arc<Frame<T>>,
   pub cdfs: CDFContext,
   pub context_update_tile_id: usize, // tile id used for the CDFontext
@@ -340,54 +309,10 @@ pub struct FrameState<T: Pixel> {
   pub deblock: DeblockState,
   pub segmentation: SegmentationState,
   pub restoration: RestorationState,
-  // Because we only reference these within a tile context,
-  // these are stored per-tile for easier access.
-  pub frame_me_stats: RefMEStats,
   pub enc_stats: EncoderStats,
 }
 
 impl<T: Pixel> FrameState<T> {
-  pub fn new(fi: &FrameInvariants<T>) -> Self {
-    // TODO(negge): Use fi.cfg.chroma_sampling when we store VideoDetails in FrameInvariants
-    FrameState::new_with_frame(
-      fi,
-      Arc::new(Frame::new(fi.width, fi.height, fi.sequence.chroma_sampling)),
-    )
-  }
-
-  /// Similar to [`FrameState::new_with_frame`], but takes an `me_stats`
-  /// and `rec` to enable reusing the same underlying allocations to create
-  /// a `FrameState`
-  ///
-  /// This function primarily exists for [`estimate_inter_costs`], and so
-  /// it does not create hres or qres versions of `frame` as downscaling is
-  /// somewhat expensive and are not needed for [`estimate_inter_costs`].
-  pub fn new_with_frame_and_me_stats_and_rec(
-    fi: &FrameInvariants<T>, frame: Arc<Frame<T>>, me_stats: RefMEStats,
-    rec: Arc<Frame<T>>,
-  ) -> Self {
-    let rs = RestorationState::new(fi, &frame);
-
-    let hres = Plane::new(0, 0, 0, 0, 0, 0);
-    let qres = Plane::new(0, 0, 0, 0, 0, 0);
-
-    Self {
-      sb_size_log2: fi.sb_size_log2(),
-      input: frame,
-      input_hres: Arc::new(hres),
-      input_qres: Arc::new(qres),
-      rec,
-      cdfs: CDFContext::new(0),
-      context_update_tile_id: 0,
-      max_tile_size_bytes: 0,
-      deblock: Default::default(),
-      segmentation: Default::default(),
-      restoration: rs,
-      frame_me_stats: me_stats,
-      enc_stats: Default::default(),
-    }
-  }
-
   pub fn new_with_frame(
     fi: &FrameInvariants<T>, frame: Arc<Frame<T>>,
   ) -> Self {
@@ -395,14 +320,9 @@ impl<T: Pixel> FrameState<T> {
     let luma_width = frame.planes[0].cfg.width;
     let luma_height = frame.planes[0].cfg.height;
 
-    let hres = frame.planes[0].downsampled(fi.width, fi.height);
-    let qres = hres.downsampled(fi.width, fi.height);
-
     Self {
       sb_size_log2: fi.sb_size_log2(),
       input: frame,
-      input_hres: Arc::new(hres),
-      input_qres: Arc::new(qres),
       rec: Arc::new(Frame::new(
         luma_width,
         luma_height,
@@ -414,7 +334,6 @@ impl<T: Pixel> FrameState<T> {
       deblock: Default::default(),
       segmentation: Default::default(),
       restoration: rs,
-      frame_me_stats: FrameMEStats::new_arc_array(fi.w_in_b, fi.h_in_b),
       enc_stats: Default::default(),
     }
   }
@@ -425,15 +344,12 @@ impl<T: Pixel> FrameState<T> {
   {
     let PlaneConfig { width, height, .. } = self.rec.planes[0].cfg;
     let sbo_0 = PlaneSuperBlockOffset(SuperBlockOffset { x: 0, y: 0 });
-    let frame_me_stats = self.frame_me_stats.clone();
-    let frame_me_stats = &mut *frame_me_stats.write().expect("poisoned lock");
     let ts = &mut TileStateMut::new(
       self,
       sbo_0,
       self.sb_size_log2,
       width,
       height,
-      frame_me_stats,
     );
 
     f(ts)
@@ -517,59 +433,34 @@ pub struct FrameInvariants<T: Pixel> {
   pub sb_height: usize,
   pub w_in_b: usize,
   pub h_in_b: usize,
-  pub input_frameno: u64,
-  pub order_hint: u32,
-  pub show_frame: bool,
-  pub showable_frame: bool,
-  pub error_resilient: bool,
-  pub intra_only: bool,
-  pub allow_high_precision_mv: bool,
-  pub frame_type: FrameType,
-  pub frame_to_show_map_idx: u32,
   pub use_reduced_tx_set: bool,
   pub reference_mode: ReferenceMode,
-  pub use_prev_frame_mvs: bool,
   pub partition_range: PartitionRange,
-  pub globalmv_transformation_type: [GlobalMVMode; INTER_REFS_PER_FRAME],
-  pub num_tg: usize,
   pub large_scale_tile: bool,
   pub disable_cdf_update: bool,
   pub allow_screen_content_tools: u32,
   pub force_integer_mv: u32,
-  pub primary_ref_frame: u32,
   pub refresh_frame_flags: u32, // a bitmask that specifies which
   // reference frame slots will be updated with the current frame
   // after it is decoded.
   pub allow_intrabc: bool,
-  pub use_ref_frame_mvs: bool,
-  pub is_filter_switchable: bool,
-  pub is_motion_mode_switchable: bool,
   pub disable_frame_end_update_cdf: bool,
-  pub allow_warped_motion: bool,
   pub cdef_search_method: CDEFSearchMethod,
   pub cdef_damping: u8,
   pub cdef_bits: u8,
   pub cdef_y_strengths: [u8; 8],
   pub cdef_uv_strengths: [u8; 8],
   pub delta_q_present: bool,
-  pub ref_frames: [u8; INTER_REFS_PER_FRAME],
-  pub ref_frame_sign_bias: [bool; INTER_REFS_PER_FRAME],
-  pub rec_buffer: ReferenceFramesSet<T>,
   pub base_q_idx: u8,
   pub dc_delta_q: [i8; 3],
   pub ac_delta_q: [i8; 3],
   pub lambda: f64,
   pub me_lambda: f64,
   pub dist_scale: [DistortionScale; 3],
-  pub me_range_scale: u8,
   pub use_tx_domain_distortion: bool,
   pub use_tx_domain_rate: bool,
-  pub idx_in_group_output: u64,
-  pub pyramid_level: u64,
   pub enable_early_exit: bool,
   pub tx_mode_select: bool,
-  pub enable_inter_txfm_split: bool,
-  pub default_filter: FilterMode,
   pub enable_segmentation: bool,
   /// Target CPU feature level.
   pub cpu_feature_level: crate::cpu_features::CpuFeatureLevel,
@@ -577,6 +468,8 @@ pub struct FrameInvariants<T: Pixel> {
   // These will be set if this is a coded (non-SEF) frame.
   // We do not need them for SEFs.
   pub coded_frame_data: Option<CodedFrameData<T>>,
+  /// The pixel type; the frame data itself lives in `FrameState`.
+  phantom: std::marker::PhantomData<T>,
 }
 
 /// These frame invariants are only used on coded frames, i.e. non-SEFs.
@@ -587,22 +480,10 @@ pub struct FrameInvariants<T: Pixel> {
 /// This may change in the future.
 #[derive(Debug, Clone)]
 pub struct CodedFrameData<T: Pixel> {
-  /// The lookahead version of `rec_buffer`, used for storing and propagating
-  /// the original reference frames (rather than reconstructed ones). The
-  /// lookahead uses both `rec_buffer` and `lookahead_rec_buffer`, where
-  /// `rec_buffer` contains the current frame's reference frames and
-  /// `lookahead_rec_buffer` contains the next frame's reference frames.
-  pub lookahead_rec_buffer: ReferenceFramesSet<T>,
   /// Frame width in importance blocks.
   pub w_in_imp_b: usize,
   /// Frame height in importance blocks.
   pub h_in_imp_b: usize,
-  /// Intra prediction cost estimations for each importance block.
-  pub lookahead_intra_costs: Box<[u32]>,
-  /// Future importance values for each importance block. That is, a value
-  /// indicating how much future frames depend on the block (for example, via
-  /// inter-prediction).
-  pub block_importances: Box<[f32]>,
   /// Pre-computed `distortion_scale`.
   pub distortion_scales: Box<[DistortionScale]>,
   /// Pre-computed `activity_scale`.
@@ -610,6 +491,7 @@ pub struct CodedFrameData<T: Pixel> {
   pub activity_mask: ActivityMask,
   /// Combined metric of activity and distortion
   pub spatiotemporal_scores: Box<[DistortionScale]>,
+  phantom: std::marker::PhantomData<T>,
 }
 
 impl<T: Pixel> CodedFrameData<T> {
@@ -619,13 +501,8 @@ impl<T: Pixel> CodedFrameData<T> {
     let h_in_imp_b = fi.h_in_b / 2;
 
     CodedFrameData {
-      lookahead_rec_buffer: ReferenceFramesSet::new(),
       w_in_imp_b,
       h_in_imp_b,
-      // This is never used before it is assigned
-      lookahead_intra_costs: Box::new([]),
-      // dynamic allocation: once per frame
-      block_importances: vec![0.; w_in_imp_b * h_in_imp_b].into_boxed_slice(),
       distortion_scales: vec![
         DistortionScale::default();
         w_in_imp_b * h_in_imp_b
@@ -638,6 +515,7 @@ impl<T: Pixel> CodedFrameData<T> {
       .into_boxed_slice(),
       activity_mask: Default::default(),
       spatiotemporal_scores: Default::default(),
+      phantom: std::marker::PhantomData,
     }
   }
 
@@ -719,34 +597,16 @@ impl<T: Pixel> FrameInvariants<T> {
       sb_height: height.align_power_of_two_and_shift(6),
       w_in_b,
       h_in_b,
-      input_frameno: 0,
-      order_hint: 0,
-      show_frame: true,
-      showable_frame: !sequence.reduced_still_picture_hdr,
-      error_resilient: false,
-      intra_only: true,
-      allow_high_precision_mv: false,
-      frame_type: FrameType::KEY,
-      frame_to_show_map_idx: 0,
       use_reduced_tx_set,
       reference_mode: ReferenceMode::SINGLE,
-      use_prev_frame_mvs: false,
       partition_range: config.speed_settings.partition.partition_range,
-      globalmv_transformation_type: [GlobalMVMode::IDENTITY;
-        INTER_REFS_PER_FRAME],
-      num_tg: 1,
       large_scale_tile: false,
       disable_cdf_update: false,
       allow_screen_content_tools: sequence.force_screen_content_tools,
       force_integer_mv: 1,
-      primary_ref_frame: PRIMARY_REF_NONE,
       refresh_frame_flags: ALL_REF_FRAMES_MASK,
-      allow_intrabc: false,
-      use_ref_frame_mvs: false,
-      is_filter_switchable: false,
-      is_motion_mode_switchable: false, // 0: only the SIMPLE motion mode will be used.
+      allow_intrabc: false, // 0: only the SIMPLE motion mode will be used.
       disable_frame_end_update_cdf: sequence.reduced_still_picture_hdr,
-      allow_warped_motion: false,
       cdef_search_method: CDEFSearchMethod::PickFromQ,
       cdef_damping: 3,
       cdef_bits: 0,
@@ -771,147 +631,40 @@ impl<T: Pixel> FrameInvariants<T> {
         13 * 4 + 3,
       ],
       delta_q_present: false,
-      ref_frames: [0; INTER_REFS_PER_FRAME],
-      ref_frame_sign_bias: [false; INTER_REFS_PER_FRAME],
-      rec_buffer: ReferenceFramesSet::new(),
       base_q_idx: config.quantizer as u8,
       dc_delta_q: [0; 3],
       ac_delta_q: [0; 3],
       lambda: 0.0,
       dist_scale: Default::default(),
       me_lambda: 0.0,
-      me_range_scale: 1,
       use_tx_domain_distortion,
       use_tx_domain_rate,
-      idx_in_group_output: 0,
-      pyramid_level: 0,
       enable_early_exit: true,
       tx_mode_select: false,
-      default_filter: FilterMode::REGULAR,
       cpu_feature_level: Default::default(),
       enable_segmentation: config.speed_settings.segmentation
         != SegmentationLevel::Disabled,
-      enable_inter_txfm_split: config
-        .speed_settings
-        .transform
-        .enable_inter_tx_split,
       sequence,
       config,
       coded_frame_data: None,
+      phantom: std::marker::PhantomData,
     }
   }
 
   pub fn new_key_frame(
     config: Arc<EncoderConfig>, sequence: Arc<Sequence>,
-    gop_input_frameno_start: u64,
   ) -> Self {
     let tx_mode_select = config.speed_settings.transform.rdo_tx_decision;
     let mut fi = Self::new(config, sequence);
-    fi.input_frameno = gop_input_frameno_start;
     fi.tx_mode_select = tx_mode_select;
     fi.coded_frame_data = Some(CodedFrameData::new(&fi));
     fi
   }
 
 
-  pub fn is_show_existing_frame(&self) -> bool {
-    self.coded_frame_data.is_none()
-  }
 
-  pub fn clone_without_coded_data(&self) -> Self {
-    Self {
-      coded_frame_data: None,
 
-      sequence: self.sequence.clone(),
-      config: self.config.clone(),
-      width: self.width,
-      height: self.height,
-      render_width: self.render_width,
-      render_height: self.render_height,
-      frame_size_override_flag: self.frame_size_override_flag,
-      render_and_frame_size_different: self.render_and_frame_size_different,
-      sb_width: self.sb_width,
-      sb_height: self.sb_height,
-      w_in_b: self.w_in_b,
-      h_in_b: self.h_in_b,
-      input_frameno: self.input_frameno,
-      order_hint: self.order_hint,
-      show_frame: self.show_frame,
-      showable_frame: self.showable_frame,
-      error_resilient: self.error_resilient,
-      intra_only: self.intra_only,
-      allow_high_precision_mv: self.allow_high_precision_mv,
-      frame_type: self.frame_type,
-      frame_to_show_map_idx: self.frame_to_show_map_idx,
-      use_reduced_tx_set: self.use_reduced_tx_set,
-      reference_mode: self.reference_mode,
-      use_prev_frame_mvs: self.use_prev_frame_mvs,
-      partition_range: self.partition_range,
-      globalmv_transformation_type: self.globalmv_transformation_type,
-      num_tg: self.num_tg,
-      large_scale_tile: self.large_scale_tile,
-      disable_cdf_update: self.disable_cdf_update,
-      allow_screen_content_tools: self.allow_screen_content_tools,
-      force_integer_mv: self.force_integer_mv,
-      primary_ref_frame: self.primary_ref_frame,
-      refresh_frame_flags: self.refresh_frame_flags,
-      allow_intrabc: self.allow_intrabc,
-      use_ref_frame_mvs: self.use_ref_frame_mvs,
-      is_filter_switchable: self.is_filter_switchable,
-      is_motion_mode_switchable: self.is_motion_mode_switchable,
-      disable_frame_end_update_cdf: self.disable_frame_end_update_cdf,
-      allow_warped_motion: self.allow_warped_motion,
-      cdef_search_method: self.cdef_search_method,
-      cdef_damping: self.cdef_damping,
-      cdef_bits: self.cdef_bits,
-      cdef_y_strengths: self.cdef_y_strengths,
-      cdef_uv_strengths: self.cdef_uv_strengths,
-      delta_q_present: self.delta_q_present,
-      ref_frames: self.ref_frames,
-      ref_frame_sign_bias: self.ref_frame_sign_bias,
-      rec_buffer: self.rec_buffer.clone(),
-      base_q_idx: self.base_q_idx,
-      dc_delta_q: self.dc_delta_q,
-      ac_delta_q: self.ac_delta_q,
-      lambda: self.lambda,
-      me_lambda: self.me_lambda,
-      dist_scale: self.dist_scale,
-      me_range_scale: self.me_range_scale,
-      use_tx_domain_distortion: self.use_tx_domain_distortion,
-      use_tx_domain_rate: self.use_tx_domain_rate,
-      idx_in_group_output: self.idx_in_group_output,
-      pyramid_level: self.pyramid_level,
-      enable_early_exit: self.enable_early_exit,
-      tx_mode_select: self.tx_mode_select,
-      enable_inter_txfm_split: self.enable_inter_txfm_split,
-      default_filter: self.default_filter,
-      enable_segmentation: self.enable_segmentation,
-      cpu_feature_level: self.cpu_feature_level,
-    }
-  }
 
-  pub fn set_ref_frame_sign_bias(&mut self) {
-    for i in 0..INTER_REFS_PER_FRAME {
-      self.ref_frame_sign_bias[i] = if !self.sequence.enable_order_hint {
-        false
-      } else if let Some(ref rec) =
-        self.rec_buffer.frames[self.ref_frames[i] as usize]
-      {
-        let hint = rec.order_hint;
-        self.sequence.get_relative_dist(hint, self.order_hint) > 0
-      } else {
-        false
-      };
-    }
-  }
-
-  pub fn get_frame_subtype(&self) -> usize {
-    if self.frame_type == FrameType::KEY {
-      FRAME_SUBTYPE_I
-    } else {
-      FRAME_SUBTYPE_P + (self.pyramid_level as usize)
-    }
-  }
 
   fn pick_strength_from_q(&mut self, qps: &QuantizerParameters) {
     self.cdef_damping = 3 + (self.base_q_idx >> 6);
@@ -956,11 +709,6 @@ impl<T: Pixel> FrameInvariants<T> {
   }
 }
 
-impl<T: Pixel> fmt::Display for FrameInvariants<T> {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    write!(f, "Input Frame {} - {}", self.input_frameno, self.frame_type)
-  }
-}
 
 
 fn write_key_frame_obus<T: Pixel>(
@@ -2749,7 +2497,7 @@ fn write_tile_group_header(tile_start_and_end_present_flag: bool) -> Vec<u8> {
 
 
 fn get_initial_segmentation<T: Pixel>(
-  fi: &FrameInvariants<T>,
+  _fi: &FrameInvariants<T>,
 ) -> SegmentationState {
   // Key frames have no primary reference frame to inherit segmentation from.
   SegmentationState::default()

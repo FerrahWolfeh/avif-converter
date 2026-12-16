@@ -71,7 +71,6 @@ mod entropymode;
 mod levels;
 mod lrf;
 mod mc;
-mod me;
 mod rate;
 mod recon_intra;
 mod scan_order;

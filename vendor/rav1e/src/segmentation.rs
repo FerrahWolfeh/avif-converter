@@ -8,7 +8,6 @@
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
 use crate::context::*;
-use crate::header::PRIMARY_REF_NONE;
 use crate::partition::BlockSize;
 use crate::rdo::spatiotemporal_scale;
 use crate::rdo::DistortionScale;
@@ -29,7 +28,8 @@ pub fn segmentation_optimize<T: Pixel>(
     fs.segmentation.update_map = true;
 
     // We don't change the values between frames.
-    fs.segmentation.update_data = fi.primary_ref_frame == PRIMARY_REF_NONE;
+    // Key frames have no primary reference frame.
+    fs.segmentation.update_data = true;
 
     // Avoid going into lossless mode by never bringing qidx below 1.
     // Because base_q_idx changes more frequently than the segmentation

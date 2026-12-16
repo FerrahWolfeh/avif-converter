@@ -34,7 +34,7 @@ pub(crate) fn encode_still<T: Pixel>(
 
   let seq = Arc::new(Sequence::new(config));
   let mut fi =
-    FrameInvariants::new_key_frame(config.clone(), seq, 0);
+    FrameInvariants::new_key_frame(config.clone(), seq);
   let mut fs = FrameState::new_with_frame(&fi, frame.clone());
 
   let mut log_isqrt_mean_scale = 0i64;
