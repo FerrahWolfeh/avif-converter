@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use color_eyre::eyre::{bail, eyre, Result};
 
 use crate::cli::ThreadNice;
+use crate::core::preview::LivePreview;
 use crate::encoders::avif::encode::{EncodeProgress, Encoder, GridMode};
 use crate::image_file::ImageFile;
 use crate::name_fun::Name;
@@ -17,10 +18,12 @@ use crate::utils::sys_threads;
 /// source path, which is the file's identity (file names are not unique).
 #[derive(Debug, Clone)]
 pub enum ConvEvent {
-    /// A worker picked up this file. `progress` fills in as it encodes.
+    /// A worker picked up this file. `progress` fills in as it encodes, and
+    /// `preview` too when [`EncodeOpts::preview`] is on.
     Begin {
         path: PathBuf,
         progress: Arc<EncodeProgress>,
+        preview: Option<Arc<LivePreview>>,
     },
     /// The file was encoded (and saved, unless in benchmark mode).
     Done {
@@ -64,6 +67,8 @@ pub struct EncodeOpts {
     pub cancel: Arc<AtomicBool>,
     /// Decode the result and compute its SSIMULACRA 2 score.
     pub score: bool,
+    /// Draw each image as it encodes, for the TUI.
+    pub preview: bool,
 }
 
 impl EncodeOpts {
@@ -83,6 +88,7 @@ impl EncodeOpts {
             priority: globals.priority,
             cancel: Arc::new(AtomicBool::new(false)),
             score: false,
+            preview: false,
         }
     }
 
@@ -127,12 +133,14 @@ pub fn run_pipeline(files: Vec<PathBuf>, opts: EncodeOpts, tx: Sender<ConvEvent>
                             break;
                         };
                         let progress = Arc::new(EncodeProgress::default());
+                        let preview = opts.preview.then(Arc::<LivePreview>::default);
                         let _ = tx.send(ConvEvent::Begin {
                             path: path.clone(),
                             progress: Arc::clone(&progress),
+                            preview: preview.clone(),
                         });
                         let event = catch_unwind(AssertUnwindSafe(|| {
-                            encode_one(path, opts, threads_per_file, progress)
+                            encode_one(path, opts, threads_per_file, progress, preview)
                         }))
                         .unwrap_or_else(|panic| {
                             Err(eyre!("encoder panicked: {}", panic_msg(&panic)))
@@ -159,6 +167,7 @@ fn encode_one(
     opts: &EncodeOpts,
     threads: usize,
     progress: Arc<EncodeProgress>,
+    preview: Option<Arc<LivePreview>>,
 ) -> Result<ConvEvent> {
     let started = Instant::now();
     let mut image = ImageFile::new_from_path(path)?;
@@ -172,6 +181,10 @@ fn encode_one(
         .with_bit_depth(opts.bit_depth)
         .with_grid(opts.grid)
         .with_progress(Arc::clone(&progress));
+    let encoder = match preview {
+        Some(preview) => encoder.with_preview(preview),
+        None => encoder,
+    };
     let enc_size = image.convert_to_avif_stored(encoder, opts.remove_alpha)?;
     let elapsed = started.elapsed();
 

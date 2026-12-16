@@ -52,7 +52,18 @@ pub fn draw_convert(f: &mut Frame, area: Rect, app: &App) {
         .constraints([Constraint::Min(3), Constraint::Length(3)])
         .split(area);
 
-    draw_file_table(f, chunks[0], app);
+    // The preview takes the right side when there is one and room for it.
+    match app.preview_source() {
+        Some(source) if chunks[0].width >= 100 => {
+            let [table, preview] = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Min(60), Constraint::Percentage(40)])
+                .areas(chunks[0]);
+            draw_file_table(f, table, app);
+            app.preview.draw(f, preview, source);
+        }
+        _ => draw_file_table(f, chunks[0], app),
+    }
     draw_totals(f, chunks[1], app);
 }
 
@@ -144,7 +155,9 @@ fn draw_file_table(f: &mut Frame, area: Rect, app: &App) {
                     .style(row_style)
                 }
 
-                RowState::Encoding { since, progress } => {
+                RowState::Encoding {
+                    since, progress, ..
+                } => {
                     let elapsed = since.elapsed();
                     let spin = spinner_char(app.tick);
                     let name = truncate(&row.name, name_w);

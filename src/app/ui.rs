@@ -58,7 +58,7 @@ fn draw_tab_bar(f: &mut Frame, area: Rect, app: &App) {
     let selected = Tab::ALL.iter().position(|t| *t == app.tab).unwrap_or(0);
 
     let hint = if app.tab == Tab::Convert {
-        " r=start  s=settings  x=stop  c=clear  q=quit "
+        " r=start  s=settings  p=preview  x=stop  c=clear  q=quit "
     } else {
         " Tab=switch  q=quit "
     };

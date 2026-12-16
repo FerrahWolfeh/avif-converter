@@ -43,6 +43,7 @@ cli = [
     "dep:kamadak-exif",
     "dep:walkdir",
     "dep:ratatui",
+    "dep:ratatui-image",
     "dep:crossterm",
     "dep:ssimulacra2",
     "dep:dav1d",
@@ -88,6 +89,7 @@ owo-colors = { version = "4.4.2", optional = true }
 png = { version = "0.18.1", optional = true }
 rand = { version = "0.10.5", optional = true }
 ratatui = { version = "0.30.2", features = ["crossterm"], optional = true }
+ratatui-image = { version = "12.0.0", default-features = false, features = ["crossterm"], optional = true }
 sha2 = { version = "0.11.3", optional = true }
 ssimulacra2 = { version = "0.5.1", optional = true }
 thread-priority = { version = "3.1.1", optional = true }

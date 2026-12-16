@@ -210,6 +210,10 @@ impl EncodeProgress {
 /// Called from the encoding threads, several at once: copy what you need
 /// and return; drop updates rather than wait, or the encoder waits too.
 pub trait Preview: Send + Sync + std::fmt::Debug {
+    /// Called once before any update: the image's size and the encoder's
+    /// bit depth (8, 10 or 12), which the samples are in.
+    fn start(&self, _width: usize, _height: usize, _bit_depth: u8) {}
+
     /// A superblock right after it was coded, before the loop filters, at
     /// (`x`, `y`) in the image. Y, Cb, Cr planes for colour; one for alpha.
     fn superblock(&self, channel: Channel, x: usize, y: usize, planes: &[PreviewPlane<'_>]);
@@ -540,6 +544,10 @@ impl Encoder {
             p.step.store(EncodeProgress::ENCODING, Ordering::Relaxed);
             Arc::clone(&p.frame)
         });
+
+        if let Some(preview) = &self.preview {
+            preview.start(width, height, self.bit_depth);
+        }
 
         let config = |quantizer: u8, chroma_sampling, color_description| Av1EncodeConfig {
             width: tile_width,

@@ -1,3 +1,4 @@
+pub mod preview;
 pub mod tabs;
 pub mod ui;
 
@@ -12,9 +13,11 @@ use crate::cli::commands::avif::Avif;
 use crate::cli::Args as Globals;
 use crate::cli::ThreadNice;
 use crate::core::pipeline::{run_pipeline, ConvEvent, EncodeOpts};
+use crate::core::preview::LivePreview;
 use crate::encoders::avif::encode::GridMode;
 use crate::name_fun::Name;
 use crate::utils::parse_files;
+use preview::{PreviewMode, PreviewPane, Source};
 use std::path::PathBuf;
 
 // ─── Tab ────────────────────────────────────────────────────────────────────
@@ -119,6 +122,7 @@ pub enum RowState {
     Encoding {
         since: Instant,
         progress: Arc<crate::encoders::avif::encode::EncodeProgress>,
+        preview: Option<Arc<LivePreview>>,
     },
     Done {
         orig: u64,
@@ -316,12 +320,13 @@ pub struct App {
     quit_pending: bool,
 
     pub inspect: InspectState,
+    pub preview: PreviewPane,
     pub tick: u64,
     rx: Option<Receiver<ConvEvent>>,
 }
 
 impl App {
-    pub fn new(globals: &Globals, avif_cmd: &Avif) -> Self {
+    pub fn new(globals: &Globals, avif_cmd: &Avif, preview: PreviewPane) -> Self {
         App {
             tab: Tab::Convert,
             settings_open: false,
@@ -342,6 +347,7 @@ impl App {
             message: None,
             quit_pending: false,
             inspect: InspectState::new(),
+            preview,
             tick: 0,
             rx: None,
         }
@@ -412,6 +418,7 @@ impl App {
             priority: s.priority,
             cancel: Arc::new(AtomicBool::new(false)),
             score: s.score,
+            preview: true,
         };
 
         if paths.is_empty() {
@@ -461,11 +468,16 @@ impl App {
 
         while let Ok(event) = rx.try_recv() {
             let (path, state) = match event {
-                ConvEvent::Begin { path, progress } => (
+                ConvEvent::Begin {
+                    path,
+                    progress,
+                    preview,
+                } => (
                     path,
                     RowState::Encoding {
                         since: Instant::now(),
                         progress,
+                        preview,
                     },
                 ),
                 ConvEvent::Done {
@@ -501,11 +513,47 @@ impl App {
                 }
             };
             if let Some(row) = self.rows.iter_mut().find(|r| r.path == path) {
+                if let RowState::Encoding {
+                    preview: Some(preview),
+                    ..
+                } = &row.state
+                {
+                    if matches!(state, RowState::Done { .. }) {
+                        self.preview.last = Some((row.name.clone(), Arc::clone(preview)));
+                    }
+                }
                 row.state = state;
             }
         }
 
         self.tick = self.tick.wrapping_add(1);
+    }
+
+    /// The image for the preview pane: the one under the cursor if it is
+    /// encoding, else the one that started last, else the last one done.
+    /// `None` when the pane is off or there is nothing to show.
+    pub fn preview_source(&self) -> Option<Source<'_>> {
+        if self.preview.mode == PreviewMode::Off {
+            return None;
+        }
+        fn encoding(row: &FileRow) -> Option<(Instant, &str, &Arc<LivePreview>)> {
+            match &row.state {
+                RowState::Encoding {
+                    since,
+                    preview: Some(preview),
+                    ..
+                } => Some((*since, row.name.as_str(), preview)),
+                _ => None,
+            }
+        }
+        let (name, preview) = self
+            .rows
+            .get(self.cursor)
+            .and_then(encoding)
+            .or_else(|| self.rows.iter().filter_map(encoding).max_by_key(|e| e.0))
+            .map(|(_, name, preview)| (name, preview))
+            .or_else(|| self.preview.last.as_ref().map(|(n, p)| (n.as_str(), p)))?;
+        Some(Source { name, preview })
     }
 
     /// No job is running or stopping.
@@ -585,7 +633,9 @@ fn cycle_name(current: Name, dir: i32) -> Name {
 pub fn run(avif_cmd: Avif, globals: &Globals) -> Result<()> {
     install_panic_hook();
     let mut terminal = ratatui::try_init()?;
-    let result = event_loop(&mut terminal, &avif_cmd, globals);
+    // Before the event loop reads stdin: the terminal answers there.
+    let preview = PreviewPane::detect();
+    let result = event_loop(&mut terminal, &avif_cmd, globals, preview);
     ratatui::restore();
     result
 }
@@ -607,8 +657,9 @@ fn event_loop(
     terminal: &mut ratatui::DefaultTerminal,
     avif_cmd: &Avif,
     globals: &Globals,
+    preview: PreviewPane,
 ) -> Result<()> {
-    let mut app = App::new(globals, avif_cmd);
+    let mut app = App::new(globals, avif_cmd, preview);
     // Discover files immediately so the list is visible before the job starts.
     app.discover(avif_cmd);
 
@@ -719,6 +770,8 @@ fn handle_key(app: &mut App, avif_cmd: &Avif, code: KeyCode) -> bool {
         KeyCode::Char('r') | KeyCode::Enter if app.tab == Tab::Convert && app.is_idle() => {
             app.start_pipeline(avif_cmd);
         }
+        // Preview: terminal graphics, half blocks, off.
+        KeyCode::Char('p') if app.tab == Tab::Convert => app.preview.next_mode(),
         // Stop.
         KeyCode::Char('x') if app.job_status == JobStatus::Running => {
             app.stop_pipeline();
