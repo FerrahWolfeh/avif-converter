@@ -209,7 +209,7 @@ fn decode_av1(data: &[u8]) -> Result<dav1d::Picture> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encoders::avif::encode::{Encoder, GridMode};
+    use crate::encoders::avif::encode::{Channel, Encoder, GridMode, Preview, PreviewPlane, Stage};
     use crate::image_file::ImageFile;
     use image::GenericImageView;
 
@@ -297,6 +297,115 @@ mod tests {
                 assert!(ids.windows(2).all(|w| w[0] < w[1]), "ipma order: {ids:?}");
             }
             assert_ipma_ordered(&b.children);
+        }
+    }
+
+    /// Per channel: how often each pixel came in a superblock, and the
+    /// samples left by the last pass of each region.
+    type Seen = (Vec<u32>, Vec<Vec<u16>>);
+
+    /// Records what the encoder's preview hook shows.
+    #[derive(Debug, Default)]
+    struct Recorder {
+        state: std::sync::Mutex<std::collections::HashMap<u8, Seen>>,
+        width: usize,
+        height: usize,
+    }
+
+    impl Recorder {
+        fn with<R>(&self, channel: Channel, planes: usize, f: impl FnOnce(&mut Seen) -> R) -> R {
+            let mut state = self.state.lock().unwrap();
+            let n = self.width * self.height;
+            f(state
+                .entry(channel as u8)
+                .or_insert_with(|| (vec![0; n], vec![vec![0; n]; planes])))
+        }
+    }
+
+    impl Preview for Recorder {
+        fn superblock(&self, channel: Channel, x: usize, y: usize, planes: &[PreviewPlane<'_>]) {
+            self.with(channel, planes.len(), |(seen, _)| {
+                for row in 0..planes[0].height {
+                    for col in 0..planes[0].width {
+                        seen[(y + row) * self.width + x + col] += 1;
+                    }
+                }
+            });
+        }
+
+        fn region(
+            &self,
+            channel: Channel,
+            _stage: Stage,
+            x: usize,
+            y: usize,
+            planes: &[PreviewPlane<'_>],
+        ) {
+            self.with(channel, planes.len(), |(_, last)| {
+                for (plane, out) in planes.iter().zip(last.iter_mut()) {
+                    for row in 0..plane.height {
+                        for col in 0..plane.width {
+                            out[(y + row) * self.width + x + col] = plane.get(col, row);
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    /// The preview hook covers every pixel once with superblocks, and its
+    /// last pass is exactly what a decoder gets from the file.
+    #[test]
+    fn preview_matches_the_decoded_image() {
+        let (w, h) = (700, 400);
+        let rgba: Vec<rgb::RGBA<u8>> = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                rgb::RGBA::new(
+                    (x * 255 / w) as u8,
+                    (y * 255 / h) as u8,
+                    (x ^ y) as u8,
+                    (x + y) as u8,
+                )
+            })
+            .collect();
+        let recorder = std::sync::Arc::new(Recorder {
+            width: w,
+            height: h,
+            ..Default::default()
+        });
+        // Speed 8 and quality 60: deblocking, CDEF and loop restoration all
+        // run. Tiles of at most 512: a 2×1 grid, the right tile padded.
+        let avif = Encoder::new()
+            .with_quality(60.)
+            .with_speed(8)
+            .with_num_threads(4)
+            .with_grid(GridMode::MaxTile(512))
+            .with_preview(recorder.clone())
+            .encode_rgba(imgref::Img::new(&rgba[..], w, h))
+            .unwrap()
+            .avif_file;
+
+        let coded = isobmff::coded_images(&avif).unwrap();
+        assert_eq!(coded.color.grid, (2, 1));
+        let state = recorder.state.lock().unwrap();
+        for (channel, image) in [
+            (Channel::Color, &coded.color),
+            (Channel::Alpha, coded.alpha.as_ref().unwrap()),
+        ] {
+            let (seen, last) = &state[&(channel as u8)];
+            assert!(
+                seen.iter().all(|&n| n == 1),
+                "{channel:?}: superblocks don't tile the image"
+            );
+            let decoded = Planes::decode(image).unwrap();
+            assert_eq!(last.len(), decoded.planes.len());
+            for (p, (got, want)) in last.iter().zip(&decoded.planes).enumerate() {
+                assert!(
+                    got == want,
+                    "{channel:?} plane {p} differs from the decoded image"
+                );
+            }
         }
     }
 }

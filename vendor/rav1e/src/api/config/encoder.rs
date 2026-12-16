@@ -118,6 +118,10 @@ pub struct EncoderConfig {
   /// avif-converter: progress within a frame, for callers to display.
   #[serde(skip)]
   pub progress: Option<std::sync::Arc<FrameProgress>>,
+
+  /// avif-converter: reconstructed pixels while a frame is encoded.
+  #[serde(skip)]
+  pub preview: Option<std::sync::Arc<dyn EncodePreview>>,
 }
 
 /// avif-converter: where the encoder is inside a frame. Updated from the
@@ -143,6 +147,61 @@ impl FrameProgress {
   pub const RESTORATION: u8 = 4;
   /// Filters done; writing the frame's bitstream.
   pub const WRITING: u8 = 5;
+}
+
+/// avif-converter: receives the reconstruction while a frame is encoded,
+/// for a live preview.
+///
+/// Called from the encoding threads, several at once: copy what you need
+/// and return; drop updates rather than wait, or the encoder waits too.
+pub trait EncodePreview: Send + Sync + fmt::Debug {
+  /// A superblock right after it was coded, before the loop filters.
+  /// `x` and `y` are its luma position in the frame; edge superblocks are
+  /// cropped to the frame.
+  fn superblock(&self, x: usize, y: usize, planes: &[PreviewPlane<'_>]);
+
+  /// The whole frame after a frame-wide pass: `stage` is the
+  /// `FrameProgress` stage that just finished (`DEBLOCK`, `CDEF` or
+  /// `RESTORATION`). Passes that don't run aren't reported.
+  fn frame(&self, stage: u8, planes: &[PreviewPlane<'_>]);
+}
+
+/// avif-converter: a borrowed view of one plane (or part of one).
+#[derive(Debug, Clone, Copy)]
+pub struct PreviewPlane<'a> {
+  /// The samples, from the top-left one.
+  pub samples: PreviewSamples<'a>,
+  /// Samples from one row to the next.
+  pub stride: usize,
+  /// Width in this plane's samples (chroma may be subsampled).
+  pub width: usize,
+  /// Height in this plane's samples.
+  pub height: usize,
+  /// Horizontal subsampling: 1 if this plane has half the luma width.
+  pub xdec: usize,
+  /// Vertical subsampling: 1 if this plane has half the luma height.
+  pub ydec: usize,
+}
+
+/// avif-converter: 8-bit samples, or 10/12-bit ones stored in `u16`.
+#[derive(Debug, Clone, Copy)]
+pub enum PreviewSamples<'a> {
+  /// 8-bit samples.
+  U8(&'a [u8]),
+  /// 10 or 12-bit samples.
+  U16(&'a [u16]),
+}
+
+impl PreviewPlane<'_> {
+  /// The sample at `(x, y)`, inside `width`×`height`.
+  #[inline]
+  pub fn get(&self, x: usize, y: usize) -> u16 {
+    let i = y * self.stride + x;
+    match self.samples {
+      PreviewSamples::U8(s) => s[i].into(),
+      PreviewSamples::U16(s) => s[i],
+    }
+  }
 }
 
 /// Default preset for `EncoderConfig`: it is a balance between quality and
@@ -201,6 +260,7 @@ impl EncoderConfig {
       tiles: 0,
       speed_settings: SpeedSettings::from_preset(speed),
       progress: None,
+      preview: None,
     }
   }
 

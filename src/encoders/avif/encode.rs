@@ -202,6 +202,97 @@ impl EncodeProgress {
     }
 }
 
+/// Watches an image being encoded: rav1e's reconstruction, which is what a
+/// decoder will show, in image coordinates. With a grid, every tile is a
+/// separate AV1 image, so a pass covers one tile; tiles go in row-major
+/// order, colour first, then alpha.
+///
+/// Called from the encoding threads, several at once: copy what you need
+/// and return; drop updates rather than wait, or the encoder waits too.
+pub trait Preview: Send + Sync + std::fmt::Debug {
+    /// A superblock right after it was coded, before the loop filters, at
+    /// (`x`, `y`) in the image. Y, Cb, Cr planes for colour; one for alpha.
+    fn superblock(&self, channel: Channel, x: usize, y: usize, planes: &[PreviewPlane<'_>]);
+
+    /// A region (the image, or a grid tile) at (`x`, `y`) after a
+    /// frame-wide pass: `stage` is `Deblocking`, `Cdef` or `Restoration`.
+    fn region(
+        &self,
+        channel: Channel,
+        stage: Stage,
+        x: usize,
+        y: usize,
+        planes: &[PreviewPlane<'_>],
+    );
+}
+
+pub use rav1e::prelude::{PreviewPlane, PreviewSamples};
+
+/// Which AV1 image a [`Preview`] update belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Channel {
+    /// YCbCr, BT.601 full range, at the encoder's bit depth.
+    Color,
+    /// One plane of alpha, full range.
+    Alpha,
+}
+
+/// rav1e's preview hook for one AV1 image (a grid tile, or the image):
+/// moves updates to image coordinates and crops away the tile's padding.
+#[derive(Debug)]
+struct TilePreview {
+    inner: Arc<dyn Preview>,
+    channel: Channel,
+    /// Tile origin in the image, and the image size.
+    origin: (usize, usize),
+    image: (usize, usize),
+}
+
+impl TilePreview {
+    /// `planes` cropped to the image, for a block at (`x`, `y`) in the tile;
+    /// `None` when it lies wholly in the padding.
+    fn crop<'a>(
+        &self,
+        x: usize,
+        y: usize,
+        planes: &[PreviewPlane<'a>],
+    ) -> Option<(usize, usize, Vec<PreviewPlane<'a>>)> {
+        let (ix, iy) = (self.origin.0 + x, self.origin.1 + y);
+        let (w, h) = (self.image.0.checked_sub(ix)?, self.image.1.checked_sub(iy)?);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let planes = planes
+            .iter()
+            .map(|p| PreviewPlane {
+                width: p.width.min((w + p.xdec) >> p.xdec),
+                height: p.height.min((h + p.ydec) >> p.ydec),
+                ..*p
+            })
+            .collect();
+        Some((ix, iy, planes))
+    }
+}
+
+impl EncodePreview for TilePreview {
+    fn superblock(&self, x: usize, y: usize, planes: &[PreviewPlane<'_>]) {
+        if let Some((x, y, planes)) = self.crop(x, y, planes) {
+            self.inner.superblock(self.channel, x, y, &planes);
+        }
+    }
+
+    fn frame(&self, stage: u8, planes: &[PreviewPlane<'_>]) {
+        let stage = match stage {
+            FrameProgress::DEBLOCK => Stage::Deblocking,
+            FrameProgress::CDEF => Stage::Cdef,
+            _ => Stage::Restoration,
+        };
+        if let Some((x, y, planes)) = self.crop(0, 0, planes) {
+            self.inner.region(self.channel, stage, x, y, &planes);
+        }
+    }
+}
+
 /// Encoder config builder
 #[derive(Debug, Clone)]
 pub struct Encoder {
@@ -219,6 +310,7 @@ pub struct Encoder {
     exif: Vec<u8>,
     grid: GridMode,
     progress: Option<Arc<EncodeProgress>>,
+    preview: Option<Arc<dyn Preview>>,
 }
 
 impl Default for Encoder {
@@ -241,6 +333,7 @@ impl Encoder {
             exif: vec![],
             grid: GridMode::default(),
             progress: None,
+            preview: None,
         }
     }
 
@@ -301,6 +394,13 @@ impl Encoder {
     #[must_use]
     pub fn with_progress(mut self, progress: Arc<EncodeProgress>) -> Self {
         self.progress = Some(progress);
+        self
+    }
+
+    /// Shows the reconstruction while encoding; see [`Preview`].
+    #[must_use]
+    pub fn with_preview(mut self, preview: Arc<dyn Preview>) -> Self {
+        self.preview = Some(preview);
         self
     }
 
@@ -452,6 +552,19 @@ impl Encoder {
             chroma_sampling,
             color_description,
             progress: progress.clone(),
+            preview: None,
+        };
+        // A config for the tile at `origin`, with its own preview hook.
+        let for_tile = |config: &Av1EncodeConfig, channel, origin| Av1EncodeConfig {
+            preview: self.preview.as_ref().map(|inner| {
+                Arc::new(TilePreview {
+                    inner: Arc::clone(inner),
+                    channel,
+                    origin,
+                    image: (width, height),
+                }) as Arc<dyn EncodePreview>
+            }),
+            ..config.clone()
         };
         // Tile origins in row-major order. Tiles past the right or bottom edge
         // repeat the edge pixels; the grid crops them away.
@@ -466,7 +579,7 @@ impl Encoder {
         let color_config = config(self.quantizer, ChromaSampling::Cs444, color_description);
         let color_tiles = origins()
             .map(|origin| {
-                encode_to_av1::<P>(&color_config, |frame| {
+                encode_to_av1::<P>(&for_tile(&color_config, Channel::Color, origin), |frame| {
                     init_frame_color(tile_width, tile_height, threads, frame, |x, y| {
                         let (x, y) = clamp(origin, x, y);
                         color(x, y)
@@ -481,12 +594,21 @@ impl Encoder {
                 let alpha_config = config(self.alpha_quantizer, ChromaSampling::Cs400, None);
                 let tiles = origins()
                     .map(|origin| {
-                        encode_to_av1::<P>(&alpha_config, |frame| {
-                            init_frame_alpha_pix(tile_width, tile_height, threads, frame, |x, y| {
-                                let (x, y) = clamp(origin, x, y);
-                                alpha(x, y)
-                            })
-                        })
+                        encode_to_av1::<P>(
+                            &for_tile(&alpha_config, Channel::Alpha, origin),
+                            |frame| {
+                                init_frame_alpha_pix(
+                                    tile_width,
+                                    tile_height,
+                                    threads,
+                                    frame,
+                                    |x, y| {
+                                        let (x, y) = clamp(origin, x, y);
+                                        alpha(x, y)
+                                    },
+                                )
+                            },
+                        )
                     })
                     .collect::<Result<Vec<_>>>()?;
                 Some(tiles)
@@ -735,6 +857,7 @@ impl SpeedTweaks {
     }
 }
 
+#[derive(Clone)]
 struct Av1EncodeConfig {
     pub width: usize,
     pub height: usize,
@@ -748,6 +871,7 @@ struct Av1EncodeConfig {
     pub chroma_sampling: ChromaSampling,
     pub color_description: Option<ColorDescription>,
     pub progress: Option<Arc<FrameProgress>>,
+    pub preview: Option<Arc<dyn EncodePreview>>,
 }
 
 fn rav1e_config(p: &Av1EncodeConfig) -> Config {
@@ -790,6 +914,7 @@ fn rav1e_config(p: &Av1EncodeConfig) -> Config {
         level_idx: Some(level_idx),
         speed_settings,
         progress: p.progress.clone(),
+        preview: p.preview.clone(),
     });
     cfg.with_threads(p.threads)
 }

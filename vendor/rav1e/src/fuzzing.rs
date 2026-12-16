@@ -220,6 +220,7 @@ impl Arbitrary<'_> for ArbitraryEncoder {
     let enc = EncoderConfig {
       speed_settings: SpeedSettings::from_preset(u.int_in_range(0..=10)?),
       progress: None, // avif-converter
+      preview: None, // avif-converter
       width: u.int_in_range(1..=256)?,
       height: u.int_in_range(1..=256)?,
       still_picture: Arbitrary::arbitrary(u)?,

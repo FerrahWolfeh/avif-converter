@@ -3240,6 +3240,96 @@ fn report_stage<T: Pixel>(fi: &FrameInvariants<T>, stage: u8) {
   }
 }
 
+/// avif-converter: live preview. `samples` as the caller-facing enum.
+fn preview_samples<T: Pixel>(samples: &[T]) -> PreviewSamples<'_> {
+  let (ptr, len) = (samples.as_ptr(), samples.len());
+  // SAFETY: `T` is `u8` or `u16`, as `type_enum` says.
+  unsafe {
+    match T::type_enum() {
+      PixelType::U8 => PreviewSamples::U8(std::slice::from_raw_parts(ptr.cast(), len)),
+      PixelType::U16 => {
+        PreviewSamples::U16(std::slice::from_raw_parts(ptr.cast(), len))
+      }
+    }
+  }
+}
+
+/// avif-converter: live preview. A view of a plane region.
+fn preview_region<'a, T: Pixel>(region: &'a PlaneRegion<'_, T>) -> PreviewPlane<'a> {
+  let Rect { width, height, .. } = *region.rect();
+  let stride = region.plane_cfg.stride;
+  let len = if height == 0 { 0 } else { (height - 1) * stride + width };
+  // SAFETY: the region's rows lie inside its plane, `stride` apart.
+  let samples = unsafe { std::slice::from_raw_parts(region.data_ptr(), len) };
+  PreviewPlane {
+    samples: preview_samples(samples),
+    stride,
+    width,
+    height,
+    xdec: region.plane_cfg.xdec,
+    ydec: region.plane_cfg.ydec,
+  }
+}
+
+/// avif-converter: live preview of the superblock just coded at
+/// (`sbx`, `sby`) in the tile.
+fn preview_superblock<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, sbx: usize, sby: usize,
+  preview: &dyn EncodePreview,
+) {
+  let size = 1 << ts.sb_size_log2;
+  let (x, y) = (sbx * size, sby * size);
+  let frame_x = (ts.sbo.0.x << ts.sb_size_log2) + x;
+  let frame_y = (ts.sbo.0.y << ts.sb_size_log2) + y;
+  let width = size.min(ts.width.saturating_sub(x)).min(fi.width.saturating_sub(frame_x));
+  let height =
+    size.min(ts.height.saturating_sub(y)).min(fi.height.saturating_sub(frame_y));
+  if width == 0 || height == 0 {
+    return;
+  }
+  let planes =
+    if fi.sequence.chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
+  let whole: Vec<_> = ts.rec.planes[..planes].iter().map(|p| p.as_const()).collect();
+  let regions: Vec<_> = whole
+    .iter()
+    .map(|p| {
+      let (xdec, ydec) = (p.plane_cfg.xdec, p.plane_cfg.ydec);
+      p.subregion(Area::Rect {
+        x: (x >> xdec) as isize,
+        y: (y >> ydec) as isize,
+        width: (width + xdec) >> xdec,
+        height: (height + ydec) >> ydec,
+      })
+    })
+    .collect();
+  let views: Vec<_> = regions.iter().map(preview_region).collect();
+  preview.superblock(frame_x, frame_y, &views);
+}
+
+/// avif-converter: live preview of the whole frame after a pass.
+fn preview_frame<T: Pixel>(
+  fi: &FrameInvariants<T>, rec: &Frame<T>, stage: u8,
+) {
+  let Some(preview) = &fi.config.preview else { return };
+  let planes =
+    if fi.sequence.chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
+  let views: Vec<_> = rec.planes[..planes]
+    .iter()
+    .map(|p| {
+      let PlaneConfig { stride, xdec, ydec, .. } = p.cfg;
+      PreviewPlane {
+        samples: preview_samples(p.data_origin()),
+        stride,
+        width: (fi.width + xdec) >> xdec,
+        height: (fi.height + ydec) >> ydec,
+        xdec,
+        ydec,
+      }
+    })
+    .collect();
+  preview.frame(stage, &views);
+}
+
 #[profiling::function]
 fn encode_tile_group<T: Pixel>(
   fi: &FrameInvariants<T>, fs: &mut FrameState<T>, inter_cfg: &InterConfig,
@@ -3298,6 +3388,7 @@ fn encode_tile_group<T: Pixel>(
       fi.sequence.bit_depth,
       planes,
     );
+    preview_frame(fi, &fs.rec, FrameProgress::DEBLOCK); // avif-converter
   }
 
   if fi.sequence.enable_restoration {
@@ -3315,6 +3406,7 @@ fn encode_tile_group<T: Pixel>(
         &blocks,
         Arc::get_mut(&mut fs.rec).unwrap(),
       );
+      preview_frame(fi, &fs.rec, FrameProgress::CDEF); // avif-converter
     }
     /* TODO: Don't apply if lossless */
     report_stage(fi, FrameProgress::RESTORATION); // avif-converter
@@ -3323,6 +3415,7 @@ fn encode_tile_group<T: Pixel>(
       &deblocked_frame,
       fi,
     );
+    preview_frame(fi, &fs.rec, FrameProgress::RESTORATION); // avif-converter
   } else {
     /* TODO: Don't apply if lossless */
     if fi.sequence.enable_cdef {
@@ -3335,6 +3428,7 @@ fn encode_tile_group<T: Pixel>(
         &blocks,
         Arc::get_mut(&mut fs.rec).unwrap(),
       );
+      preview_frame(fi, &fs.rec, FrameProgress::CDEF); // avif-converter
     }
   }
 
@@ -3601,6 +3695,10 @@ fn encode_tile<'a, T: Pixel>(
       // avif-converter: progress reporting, one tick per coded superblock.
       if let Some(progress) = &fi.config.progress {
         progress.superblocks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+      }
+      // avif-converter: live preview of the coded superblock.
+      if let Some(preview) = &fi.config.preview {
+        preview_superblock(fi, ts, sbx, sby, preview.as_ref());
       }
     }
   }
