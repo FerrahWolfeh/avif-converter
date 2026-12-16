@@ -368,13 +368,11 @@ impl Aviffy {
             ftyp: FtypBox {
                 major_brand: FourCC(*b"avif"),
                 minor_version: 0,
-                compatible_brands: [
-                    FourCC(*b"avif"),
-                    FourCC(*b"mif1"),
-                    FourCC(*b"miaf"),
-                    FourCC(*b"MA1B"),
-                ]
-                .into(),
+                // No profile brand (MA1B/MA1A): rav1e writes level 31 and the
+                // default 4:4:4 output is High profile, so neither would be true.
+                compatible_brands: [FourCC(*b"avif"), FourCC(*b"mif1"), FourCC(*b"miaf")]
+                    .into_iter()
+                    .collect(),
             },
             meta: MetaBox {
                 hdlr: HdlrBox {},
