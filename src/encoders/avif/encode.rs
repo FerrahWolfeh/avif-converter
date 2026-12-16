@@ -375,7 +375,7 @@ impl Encoder {
     }
 
     /// RGB pixels whose components go up to `in_max`.
-    fn encode_opaque<T: Copy + Into<f32>>(
+    fn encode_opaque<T: Copy + Into<f32> + Sync>(
         &self,
         buffer: Img<&[RGB<T>]>,
         in_max: f32,
@@ -407,8 +407,8 @@ impl Encoder {
         &self,
         width: usize,
         height: usize,
-        color: impl Fn(usize, usize) -> [P; 3],
-        alpha: Option<impl Fn(usize, usize) -> P>,
+        color: impl Fn(usize, usize) -> [P; 3] + Sync,
+        alpha: Option<impl Fn(usize, usize) -> P + Sync>,
     ) -> Result<EncodedImage> {
         let color_description = Some(ColorDescription {
             transfer_characteristics: TransferCharacteristics::SRGB,
@@ -467,7 +467,7 @@ impl Encoder {
         let color_tiles = origins()
             .map(|origin| {
                 encode_to_av1::<P>(&color_config, |frame| {
-                    init_frame_color(tile_width, tile_height, frame, |x, y| {
+                    init_frame_color(tile_width, tile_height, threads, frame, |x, y| {
                         let (x, y) = clamp(origin, x, y);
                         color(x, y)
                     })
@@ -482,7 +482,7 @@ impl Encoder {
                 let tiles = origins()
                     .map(|origin| {
                         encode_to_av1::<P>(&alpha_config, |frame| {
-                            init_frame_alpha_pix(tile_width, tile_height, frame, |x, y| {
+                            init_frame_alpha_pix(tile_width, tile_height, threads, frame, |x, y| {
                                 let (x, y) = clamp(origin, x, y);
                                 alpha(x, y)
                             })
@@ -813,49 +813,78 @@ fn tile_split(width: usize, height: usize, target: usize, max_cols: usize) -> (u
     (cols, rows)
 }
 
+/// The visible part of each row of a plane, top to bottom.
+fn plane_rows<P: Pixel>(
+    plane: &mut Plane<P>,
+    width: usize,
+    height: usize,
+) -> impl Iterator<Item = &mut [P]> {
+    let PlaneConfig {
+        stride,
+        xorigin,
+        yorigin,
+        ..
+    } = plane.cfg;
+    plane
+        .data
+        .chunks_mut(stride)
+        .skip(yorigin)
+        .take(height)
+        .map(move |row| &mut row[xorigin..xorigin + width])
+}
+
+/// Runs `f` on every item, spread in order over `threads` scoped threads.
+fn for_each_parallel<I: Send>(items: Vec<I>, threads: usize, f: impl Fn(I) + Sync) {
+    let per_thread = items.len().div_ceil(threads.max(1)).max(1);
+    let mut items = items.into_iter();
+    std::thread::scope(|s| loop {
+        let chunk: Vec<I> = items.by_ref().take(per_thread).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        let f = &f;
+        s.spawn(move || chunk.into_iter().for_each(f));
+    });
+}
+
+/// Fills the frame's planes from `px`, rows split over `threads`.
 fn init_frame_color<P: Pixel + Default>(
     width: usize,
     height: usize,
+    threads: usize,
     frame: &mut Frame<P>,
-    px: impl Fn(usize, usize) -> [P; 3],
+    px: impl Fn(usize, usize) -> [P; 3] + Sync,
 ) -> Result<()> {
-    let mut f = frame.planes.iter_mut();
-
     // it doesn't seem to be necessary to fill padding area
-    let mut y = f.next().unwrap().mut_slice(Default::default());
-    let mut u = f.next().unwrap().mut_slice(Default::default());
-    let mut v = f.next().unwrap().mut_slice(Default::default());
-
-    for (row, ((y, u), v)) in y
-        .rows_iter_mut()
-        .zip(u.rows_iter_mut())
-        .zip(v.rows_iter_mut())
-        .take(height)
+    let [y, u, v] = &mut frame.planes;
+    let rows: Vec<_> = plane_rows(y, width, height)
+        .zip(plane_rows(u, width, height))
+        .zip(plane_rows(v, width, height))
         .enumerate()
-    {
-        let y = &mut y[..width];
-        let u = &mut u[..width];
-        let v = &mut v[..width];
+        .collect();
+    for_each_parallel(rows, threads, |(row, ((y, u), v))| {
         for (col, ((y, u), v)) in y.iter_mut().zip(u).zip(v).enumerate() {
             [*y, *u, *v] = px(col, row);
         }
-    }
+    });
     Ok(())
 }
 
 fn init_frame_alpha_pix<P: Pixel + Default>(
     width: usize,
     height: usize,
+    threads: usize,
     frame: &mut Frame<P>,
-    px: impl Fn(usize, usize) -> P,
+    px: impl Fn(usize, usize) -> P + Sync,
 ) -> Result<()> {
-    let mut y = frame.planes[0].mut_slice(Default::default());
-
-    for (row, y) in y.rows_iter_mut().take(height).enumerate() {
-        for (col, y) in y[..width].iter_mut().enumerate() {
+    let rows: Vec<_> = plane_rows(&mut frame.planes[0], width, height)
+        .enumerate()
+        .collect();
+    for_each_parallel(rows, threads, |(row, y)| {
+        for (col, y) in y.iter_mut().enumerate() {
             *y = px(col, row);
         }
-    }
+    });
     Ok(())
 }
 

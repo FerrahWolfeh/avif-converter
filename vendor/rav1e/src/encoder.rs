@@ -3287,18 +3287,17 @@ fn encode_tile_group<T: Pixel>(
   fs.deblock.levels = levels;
 
   if fs.deblock.levels[0] != 0 || fs.deblock.levels[1] != 0 {
-    fs.apply_tile_state_mut(|ts| {
-      let rec = &mut ts.rec;
-      deblock_filter_frame(
-        ts.deblock,
-        rec,
-        &blocks.as_tile_blocks(),
-        fi.width,
-        fi.height,
-        fi.sequence.bit_depth,
-        planes,
-      );
-    });
+    // avif-converter: in parallel, by bands of rows and then columns.
+    let deblock = fs.deblock;
+    deblock_filter_frame_parallel(
+      &deblock,
+      Arc::get_mut(&mut fs.rec).unwrap(),
+      &blocks,
+      fi.width,
+      fi.height,
+      fi.sequence.bit_depth,
+      planes,
+    );
   }
 
   if fi.sequence.enable_restoration {
@@ -3309,10 +3308,13 @@ fn encode_tile_group<T: Pixel>(
     /* TODO: Don't apply if lossless */
     if fi.sequence.enable_cdef {
       report_stage(fi, FrameProgress::CDEF); // avif-converter
-      fs.apply_tile_state_mut(|ts| {
-        let rec = &mut ts.rec;
-        cdef_filter_tile(fi, &deblocked_frame, &blocks.as_tile_blocks(), rec);
-      });
+      // avif-converter: in parallel, by rows of filter blocks.
+      cdef_filter_frame(
+        fi,
+        &deblocked_frame,
+        &blocks,
+        Arc::get_mut(&mut fs.rec).unwrap(),
+      );
     }
     /* TODO: Don't apply if lossless */
     report_stage(fi, FrameProgress::RESTORATION); // avif-converter
@@ -3326,10 +3328,13 @@ fn encode_tile_group<T: Pixel>(
     if fi.sequence.enable_cdef {
       report_stage(fi, FrameProgress::CDEF); // avif-converter
       let deblocked_frame = (*fs.rec).clone();
-      fs.apply_tile_state_mut(|ts| {
-        let rec = &mut ts.rec;
-        cdef_filter_tile(fi, &deblocked_frame, &blocks.as_tile_blocks(), rec);
-      });
+      // avif-converter: in parallel, by rows of filter blocks.
+      cdef_filter_frame(
+        fi,
+        &deblocked_frame,
+        &blocks,
+        Arc::get_mut(&mut fs.rec).unwrap(),
+      );
     }
   }
 

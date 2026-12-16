@@ -1481,62 +1481,42 @@ fn sse_plane<T: Pixel>(
     >> ydec
     << ydec; // Clippy can go suck an egg
 
-  // No horizontal edge filtering along top of frame
-  for x in (1 << xdec..cols).step_by(1 << xdec) {
-    sse_v_edge(
-      blocks,
-      TileBlockOffset(BlockOffset { x, y: 0 }),
-      rec,
-      src,
-      v_sse,
-      pli,
-      bd,
-      xdec,
-      ydec,
-    );
-  }
-
-  // Unlike actual filtering, we're counting horizontal and vertical
-  // as separable cases.  No need to lag the horizontal processing
-  // behind vertical.
-  for y in (1 << ydec..rows).step_by(1 << ydec) {
-    // No vertical filtering along left edge of frame
-    sse_h_edge(
-      blocks,
-      TileBlockOffset(BlockOffset { x: 0, y }),
-      rec,
-      src,
-      h_sse,
-      pli,
-      bd,
-      xdec,
-      ydec,
-    );
-    for x in (1 << xdec..cols).step_by(1 << xdec) {
-      sse_v_edge(
-        blocks,
-        TileBlockOffset(BlockOffset { x, y }),
-        rec,
-        src,
-        v_sse,
-        pli,
-        bd,
-        xdec,
-        ydec,
-      );
-      sse_h_edge(
-        blocks,
-        TileBlockOffset(BlockOffset { x, y }),
-        rec,
-        src,
-        h_sse,
-        pli,
-        bd,
-        xdec,
-        ydec,
-      );
+  // avif-converter: bands of rows in parallel. The tallies are sums of
+  // integers, so the result doesn't depend on how the rows are split.
+  const BAND_MI: usize = 64 >> MI_SIZE_LOG2;
+  type Tally = [i64; MAX_LOOP_FILTER + 2];
+  let band = |y0: usize| -> (Tally, Tally) {
+    let (mut v, mut h) = ([0; MAX_LOOP_FILTER + 2], [0; MAX_LOOP_FILTER + 2]);
+    for y in (y0..rows.min(y0 + BAND_MI)).step_by(1 << ydec) {
+      for x in (0..cols).step_by(1 << xdec) {
+        let bo = TileBlockOffset(BlockOffset { x, y });
+        // No vertical filtering along the left edge of the frame, and
+        // no horizontal filtering along its top.
+        if x > 0 {
+          sse_v_edge(blocks, bo, rec, src, &mut v, pli, bd, xdec, ydec);
+        }
+        if y > 0 {
+          sse_h_edge(blocks, bo, rec, src, &mut h, pli, bd, xdec, ydec);
+        }
+      }
     }
-  }
+    (v, h)
+  };
+  let add = |(mut v, mut h): (Tally, Tally), (bv, bh): (Tally, Tally)| {
+    v.iter_mut().zip(bv).for_each(|(a, b)| *a += b);
+    h.iter_mut().zip(bh).for_each(|(a, b)| *a += b);
+    (v, h)
+  };
+  let zero = ([0; MAX_LOOP_FILTER + 2], [0; MAX_LOOP_FILTER + 2]);
+  let (v, h) = if rows > BAND_MI {
+    let starts: Vec<usize> = (0..rows).step_by(BAND_MI).collect();
+    starts.into_par_iter().map(band).reduce(|| zero, add)
+  } else {
+    band(0)
+  };
+  let (v, h) = add((*v_sse, *h_sse), (v, h));
+  *v_sse = v;
+  *h_sse = h;
 }
 
 // Deblocks all edges in all planes of a frame
@@ -1665,4 +1645,132 @@ pub fn deblock_filter_optimize<T: Pixel, U: Pixel>(
       fi.sequence.chroma_sampling == Cs400,
     )
   }
+}
+
+/// avif-converter: [`deblock_filter_frame`] over a whole frame in two
+/// parallel passes, as the AV1 spec defines it: every vertical edge, then
+/// every horizontal one. A vertical edge only changes pixels in its own
+/// rows, so the first pass splits the frame into 64-pixel bands of rows;
+/// a horizontal edge only changes its own columns, so the second pass
+/// splits it into 64-pixel bands of columns. (`deblock_plane` interleaves
+/// the two passes in one sweep, with the same result.) Bands are aligned
+/// to 64 pixels, the largest block and transform size, so edge decisions
+/// made from tile-relative offsets don't change.
+pub fn deblock_filter_frame_parallel<T: Pixel>(
+  deblock: &DeblockState, frame: &mut crate::frame::Frame<T>,
+  blocks: &FrameBlocks,
+  crop_w: usize, crop_h: usize, bd: usize, planes: usize,
+) {
+  use crate::frame::{Frame, PlaneConfig};
+
+  const BAND: usize = 64;
+  const BAND_MI: usize = BAND >> MI_SIZE_LOG2;
+
+  let enabled = |pli: usize| match pli {
+    0 => deblock.levels[0] != 0 || deblock.levels[1] != 0,
+    1 => deblock.levels[2] != 0,
+    _ => deblock.levels[3] != 0,
+  };
+  let frame_blocks = blocks.as_tile_blocks();
+  let PlaneConfig { width, height, .. } = frame.planes[0].cfg;
+  // Columns and rows of 4×4 luma blocks to filter, as in deblock_plane.
+  let extent = |pli: usize, frame: &Frame<T>| {
+    let PlaneConfig { xdec, ydec, .. } = frame.planes[pli].cfg;
+    let cols = (frame_blocks.cols().min(crop_w.div_ceil(MI_SIZE))
+      + (1 << xdec >> 1))
+      >> xdec
+      << xdec;
+    let rows = (frame_blocks.rows().min(crop_h.div_ceil(MI_SIZE))
+      + (1 << ydec >> 1))
+      >> ydec
+      << ydec;
+    (cols, rows, xdec, ydec)
+  };
+  let frame_ptr: *mut Frame<T> = frame;
+
+  // Disjoint bands of every enabled plane, as `(plane, band, region)`.
+  let bands = |vertical_edges: bool| {
+    let count = if vertical_edges {
+      height.div_ceil(BAND)
+    } else {
+      width.div_ceil(BAND)
+    };
+    let mut out = Vec::new();
+    for band in 0..count {
+      let start = band * BAND;
+      let rect = if vertical_edges {
+        TileRect { x: 0, y: start, width, height: BAND.min(height - start) }
+      } else {
+        TileRect { x: start, y: 0, width: BAND.min(width - start), height }
+      };
+      // SAFETY: bands don't overlap, and `frame` stays mutably borrowed
+      // until the pass is done.
+      let tile = TileMut::new(unsafe { &mut *frame_ptr }, rect);
+      for (pli, region) in tile.planes.into_iter().enumerate().take(planes) {
+        if enabled(pli) {
+          out.push((pli, band, region));
+        }
+      }
+    }
+    out
+  };
+
+  // Vertical edges, by bands of rows.
+  let extents: Vec<_> = (0..planes).map(|pli| extent(pli, frame)).collect();
+  bands(true).into_par_iter().for_each(|(pli, band, mut region)| {
+    let (cols, rows, xdec, ydec) = extents[pli];
+    let y0 = band * BAND_MI;
+    let band_rows = rows.saturating_sub(y0).min(BAND_MI);
+    let band_blocks = TileBlocks::new(
+      blocks,
+      0,
+      y0,
+      frame_blocks.cols(),
+      BAND_MI.min(frame_blocks.rows() - y0),
+    );
+    for y in (0..band_rows).step_by(1 << ydec) {
+      for x in (1 << xdec..cols).step_by(1 << xdec) {
+        let bo = TileBlockOffset(BlockOffset { x, y });
+        filter_v_edge(
+          deblock,
+          &band_blocks,
+          bo,
+          &mut region,
+          pli,
+          bd,
+          xdec,
+          ydec,
+        );
+      }
+    }
+  });
+
+  // Horizontal edges, by bands of columns; never the frame's top edge.
+  bands(false).into_par_iter().for_each(|(pli, band, mut region)| {
+    let (cols, rows, xdec, ydec) = extents[pli];
+    let x0 = band * BAND_MI;
+    let band_cols = cols.saturating_sub(x0).min(BAND_MI);
+    let band_blocks = TileBlocks::new(
+      blocks,
+      x0,
+      0,
+      BAND_MI.min(frame_blocks.cols() - x0),
+      frame_blocks.rows(),
+    );
+    for y in (1 << ydec..rows).step_by(1 << ydec) {
+      for x in (0..band_cols).step_by(1 << xdec) {
+        let bo = TileBlockOffset(BlockOffset { x, y });
+        filter_h_edge(
+          deblock,
+          &band_blocks,
+          bo,
+          &mut region,
+          pli,
+          bd,
+          xdec,
+          ydec,
+        );
+      }
+    }
+  });
 }

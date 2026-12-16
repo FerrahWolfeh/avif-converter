@@ -623,3 +623,61 @@ pub fn cdef_filter_tile<T: Pixel>(
     }
   }
 }
+
+/// avif-converter: [`cdef_filter_tile`] over a whole frame, in parallel:
+/// one row of filter blocks (64 luma rows) per rayon task.
+///
+/// The result is the same as one frame-wide tile: the direction analysis
+/// and the CDEF index read the frame-wide blocks at frame positions, and
+/// [`cdef_filter_superblock`] already decides edge availability from frame
+/// positions. Only the writes go through per-row tiles.
+pub fn cdef_filter_frame<T: Pixel>(
+  fi: &FrameInvariants<T>, input: &Frame<T>, blocks: &FrameBlocks,
+  output: &mut Frame<T>,
+) {
+  use rayon::iter::{IntoParallelIterator, ParallelIterator};
+
+  let frame_blocks = blocks.as_tile_blocks();
+  let PlaneConfig { width, height, .. } = output.planes[0].cfg;
+  let fb_cols = width.div_ceil(64);
+  let fb_rows = height.div_ceil(64);
+  let rows_mi = 64 >> MI_SIZE_LOG2;
+
+  let out: *mut Frame<T> = output;
+  let strips: Vec<_> = (0..fb_rows)
+    .map(|fby| {
+      let y = fby * 64;
+      let rect = TileRect { x: 0, y, width, height: 64.min(height - y) };
+      // SAFETY: the strips are disjoint rows of `output`, which stays
+      // mutably borrowed until they are all done.
+      (fby, TileMut::new(unsafe { &mut *out }, rect))
+    })
+    .collect();
+
+  strips.into_par_iter().for_each(|(fby, mut strip)| {
+    let y_mi = fby * rows_mi;
+    let strip_blocks = TileBlocks::new(
+      blocks,
+      0,
+      y_mi,
+      frame_blocks.cols(),
+      rows_mi.min(frame_blocks.rows() - y_mi),
+    );
+    for fbx in 0..fb_cols {
+      let frame_sbo = TileSuperBlockOffset(SuperBlockOffset { x: fbx, y: fby });
+      let strip_sbo = TileSuperBlockOffset(SuperBlockOffset { x: fbx, y: 0 });
+      let cdef_index = frame_blocks.get_cdef(frame_sbo);
+      let cdef_dirs =
+        cdef_analyze_superblock(fi, input, &frame_blocks, frame_sbo);
+      cdef_filter_superblock(
+        fi,
+        input,
+        &mut strip,
+        &strip_blocks,
+        strip_sbo,
+        cdef_index,
+        &cdef_dirs,
+      );
+    }
+  });
+}
