@@ -43,6 +43,12 @@ pub fn compare(request: Request) -> Result<()> {
     run_window(request, None)
 }
 
+/// Shows the window for `first`, then for each of `next` as it comes, and
+/// returns when the window is closed.
+pub fn watch(first: Request, next: Receiver<Request>) -> Result<()> {
+    run_window(first, Some(Arc::new(Mutex::new(next))))
+}
+
 /// Shows `request` in the window, opening it if needed, without waiting.
 pub fn open(request: Request) {
     let viewer = VIEWER.get_or_init(|| {

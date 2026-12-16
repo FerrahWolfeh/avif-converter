@@ -37,6 +37,12 @@ pub struct Avif {
     /// 50 medium). Decodes the output again, so it costs extra time.
     #[clap(long, default_value_t = false)]
     pub score: bool,
+
+    /// Open a window that shows the encode as it goes, then compares the
+    /// result with the original. One file only; skips the TUI.
+    #[cfg(feature = "viewer")]
+    #[clap(short = 'v', long, default_value_t = false)]
+    pub view: bool,
 }
 
 impl Avif {
@@ -64,69 +70,94 @@ impl super::RunCmd for Avif {
 
         let opts = self.encode_opts(globals);
         opts.validate(files.len())?;
+        #[cfg(feature = "viewer")]
+        if self.view && files.len() != 1 {
+            color_eyre::eyre::bail!("--view takes one file, not {}", files.len());
+        }
 
         let total_files = files.len();
         if !globals.quiet {
             println!("Converting {total_files} file(s)...");
         }
 
+        #[cfg(feature = "viewer")]
+        if self.view {
+            return self.run_with_window(files, opts, globals);
+        }
+
+        let (tx, rx) = mpsc::channel::<ConvEvent>();
+        std::thread::spawn(move || run_pipeline(files, opts, tx));
+        let (success, total_orig, total_enc) = report(rx, globals.quiet, total_files, |_| {});
+        self.finish(success, total_files, total_orig, total_enc)
+    }
+}
+
+impl Avif {
+    /// Encodes one file with the viewer open: live while it encodes, the
+    /// comparison once the AVIF is saved. The window runs on this thread;
+    /// the terminal report goes on as usual.
+    #[cfg(feature = "viewer")]
+    fn run_with_window(
+        &self,
+        files: Vec<PathBuf>,
+        mut opts: EncodeOpts,
+        globals: &Globals,
+    ) -> Result<()> {
+        use crate::viewer::{self, Request};
+
+        opts.preview = true;
         let (tx, rx) = mpsc::channel::<ConvEvent>();
         std::thread::spawn(move || run_pipeline(files, opts, tx));
 
-        let mut success = 0usize;
-        let mut total_orig = 0u64;
-        let mut total_enc = 0u64;
-
-        for event in rx {
-            match event {
-                ConvEvent::Begin { .. } => {}
-                ConvEvent::Done {
-                    path,
-                    output,
-                    orig_size,
-                    enc_size,
-                    elapsed,
-                    score,
-                } => {
-                    success += 1;
-                    total_orig += orig_size;
-                    total_enc += enc_size;
-                    if globals.quiet {
-                        continue;
+        let (first_tx, first_rx) = mpsc::channel();
+        let (next_tx, next_rx) = mpsc::channel();
+        let (success, total_orig, total_enc) = std::thread::scope(|s| {
+            // The senders move in, so they close when the report ends.
+            let reporter = s.spawn(move || {
+                report(rx, globals.quiet, 1, |event| match event {
+                    ConvEvent::Begin {
+                        path,
+                        preview: Some(preview),
+                        ..
+                    } => {
+                        let _ = first_tx.send(Request::Live {
+                            original: path.clone(),
+                            preview: preview.clone(),
+                        });
                     }
-
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    println!(
-                        "  {name}  {} -> {}  ({})  {elapsed:.2?}",
-                        ByteSize::b(orig_size).blue().bold(),
-                        ByteSize::b(enc_size).green().bold(),
-                        delta_str(orig_size, enc_size, 1),
-                    );
-                    if let Some(out) = output {
-                        println!("    -> {}", out.display().cyan());
+                    // The window moves on to the file, unless the source
+                    // was removed (keep off): the live picture is the same.
+                    ConvEvent::Done {
+                        path,
+                        output: Some(output),
+                        ..
+                    } if path.is_file() => {
+                        let _ = next_tx.send(Request::Files {
+                            original: path.clone(),
+                            encoded: output.clone(),
+                        });
                     }
-                    if let Some(s) = score {
-                        println!("    SSIMULACRA 2: {}", score_str(s));
-                    }
-                }
-                ConvEvent::Error { path, error } => {
-                    eprintln!("  {} {}: {error}", "x".red(), path.display());
-                }
-                ConvEvent::Finished { elapsed, .. } => {
-                    if !globals.quiet && total_files > 1 && total_orig > 0 {
-                        println!(
-                            "\nDone: {success}/{total_files} files in {elapsed:.2?}\n\
-                             Original: {}  ->  Encoded: {}  ({}, ~{:.1}x smaller)",
-                            ByteSize::b(total_orig).blue().bold(),
-                            ByteSize::b(total_enc).green().bold(),
-                            delta_str(total_orig, total_enc, 2),
-                            total_orig as f64 / total_enc.max(1) as f64,
-                        );
-                    }
+                    _ => {}
+                })
+            });
+            // No Begin means the encode never started; its error is printed.
+            if let Ok(first) = first_rx.recv() {
+                if let Err(e) = viewer::watch(first, next_rx) {
+                    eprintln!("  {} viewer: {e}", "x".red());
                 }
             }
-        }
+            reporter.join().expect("report thread panicked")
+        });
+        self.finish(success, 1, total_orig, total_enc)
+    }
 
+    fn finish(
+        &self,
+        success: usize,
+        total_files: usize,
+        total_orig: u64,
+        total_enc: u64,
+    ) -> Result<()> {
         if self.notify {
             crate::console::notify(
                 "Conversion completed",
@@ -140,6 +171,72 @@ impl super::RunCmd for Avif {
 
         Ok(())
     }
+}
+
+/// Prints each event as it comes; `on_event` sees it first. Returns the
+/// files done and their total sizes before and after.
+fn report(
+    rx: mpsc::Receiver<ConvEvent>,
+    quiet: bool,
+    total_files: usize,
+    mut on_event: impl FnMut(&ConvEvent),
+) -> (usize, u64, u64) {
+    let mut success = 0usize;
+    let mut total_orig = 0u64;
+    let mut total_enc = 0u64;
+
+    for event in rx {
+        on_event(&event);
+        match event {
+            ConvEvent::Begin { .. } => {}
+            ConvEvent::Done {
+                path,
+                output,
+                orig_size,
+                enc_size,
+                elapsed,
+                score,
+            } => {
+                success += 1;
+                total_orig += orig_size;
+                total_enc += enc_size;
+                if quiet {
+                    continue;
+                }
+
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                println!(
+                    "  {name}  {} -> {}  ({})  {elapsed:.2?}",
+                    ByteSize::b(orig_size).blue().bold(),
+                    ByteSize::b(enc_size).green().bold(),
+                    delta_str(orig_size, enc_size, 1),
+                );
+                if let Some(out) = output {
+                    println!("    -> {}", out.display().cyan());
+                }
+                if let Some(s) = score {
+                    println!("    SSIMULACRA 2: {}", score_str(s));
+                }
+            }
+            ConvEvent::Error { path, error } => {
+                eprintln!("  {} {}: {error}", "x".red(), path.display());
+            }
+            ConvEvent::Finished { elapsed, .. } => {
+                if !quiet && total_files > 1 && total_orig > 0 {
+                    println!(
+                        "\nDone: {success}/{total_files} files in {elapsed:.2?}\n\
+                             Original: {}  ->  Encoded: {}  ({}, ~{:.1}x smaller)",
+                        ByteSize::b(total_orig).blue().bold(),
+                        ByteSize::b(total_enc).green().bold(),
+                        delta_str(total_orig, total_enc, 2),
+                        total_orig as f64 / total_enc.max(1) as f64,
+                    );
+                }
+            }
+        }
+    }
+
+    (success, total_orig, total_enc)
 }
 
 /// Score coloured by the usual SSIMULACRA 2 bands.
