@@ -85,11 +85,16 @@ pub struct Args {
     pub no_tui: bool,
 }
 
+/// Encoder thread priority. Values are `thread_priority` crossplatform
+/// levels: 99 maps to nice -20, 0 to nice 19.
 #[derive(Debug, Copy, Clone, ValueEnum, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum ThreadNice {
-    Max = 0,
-    Min = 99,
+    /// Highest priority (nice -20). Needs CAP_SYS_NICE or root on Linux.
+    Max = 99,
+    /// Lowest priority (nice 19): encode in the background.
+    Min = 0,
+    /// Leave the priority inherited from the shell.
     Default = 55,
 }
 
@@ -100,8 +105,6 @@ impl Args {
 
     /// Sets the calling thread's scheduler priority — called per worker thread.
     pub fn set_encoder_priority_internal(thread_level: ThreadNice) {
-        // Crossplatform 55 maps to nice -3, which needs privileges on Linux and
-        // always failed. "Default" means: leave the inherited priority alone.
         if thread_level == ThreadNice::Default {
             return;
         }
@@ -109,7 +112,7 @@ impl Args {
         if set_current_thread_priority(ThreadPriority::Crossplatform(thread_response)).is_ok() {
             debug!("Thread priority set to {thread_response:?}");
         } else {
-            error!("Failed to set thread priority. Leaving as default")
+            error!("Failed to set thread priority {thread_level:?} (raising it needs privileges). Leaving as default")
         }
     }
 }
