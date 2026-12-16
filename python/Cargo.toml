@@ -1,0 +1,21 @@
+[package]
+name = "avif-converter-py"
+description = "Python bindings to avif-converter's AVIF encoder"
+authors = ["Ferrah Aiko <ferrahwolfeh@proton.me>"]
+license = "MIT"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+# The Python module is still `avif_converter` (see #[pymodule]).
+name = "avif_converter_py"
+crate-type = ["cdylib"]
+
+[dependencies]
+avif-converter = { path = "..", default-features = false }
+imgref = "1.12.0"
+numpy = "0.30.0"
+# One wheel for every Python from 3.10 on.
+pyo3 = { version = "0.30.1", features = ["abi3-py310"] }
+rgb = "0.8.52"

@@ -1,0 +1,19 @@
+# Build and install into a venv (maturin is fetched by the build):
+#   uv pip install --python /path/to/venv/bin/python /path/to/avif-converter/python
+#
+#   import avif_converter
+#   data: bytes = avif_converter.encode(rgb_array, quality=80, exif=pil_exif.tobytes())
+
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "avif-converter"
+description = "avif-converter's AVIF encoder (rav1e) for Python"
+requires-python = ">=3.10"
+dependencies = ["numpy"]
+dynamic = ["version"]
+
+[tool.maturin]
+module-name = "avif_converter"

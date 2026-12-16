@@ -9,6 +9,10 @@ readme = ""
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+[workspace]
+# python/: the Python module for the ComfyUI node, built with maturin.
+members = [".", "python"]
+
 [lib]
 name = "avif_converter"
 path = "src/lib.rs"
