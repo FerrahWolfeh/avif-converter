@@ -458,6 +458,10 @@ impl App {
     }
 
     pub fn poll_events(&mut self) {
+        #[cfg(feature = "viewer")]
+        if let Some(error) = crate::viewer::take_error() {
+            self.message = Some(error);
+        }
         let rx = match self.rx.as_ref() {
             Some(r) => r,
             None => {
@@ -554,6 +558,31 @@ impl App {
             .map(|(_, name, preview)| (name, preview))
             .or_else(|| self.preview.last.as_ref().map(|(n, p)| (n.as_str(), p)))?;
         Some(Source { name, preview })
+    }
+
+    /// Opens the comparison window for the row under the cursor.
+    #[cfg(feature = "viewer")]
+    fn open_viewer(&mut self) {
+        let Some(row) = self.rows.get(self.cursor) else {
+            return;
+        };
+        self.message = match &row.state {
+            RowState::Done {
+                output: Some(output),
+                ..
+            } if row.path.is_file() => {
+                crate::viewer::open(crate::viewer::Request::Files {
+                    original: row.path.clone(),
+                    encoded: output.clone(),
+                });
+                None
+            }
+            RowState::Done { output: None, .. } => {
+                Some("Nothing to compare: benchmark mode saves no AVIF".into())
+            }
+            RowState::Done { .. } => Some(format!("{} was removed (keep is off)", row.name)),
+            _ => Some("Compare: pick a file that is done".into()),
+        };
     }
 
     /// No job is running or stopping.
@@ -770,6 +799,9 @@ fn handle_key(app: &mut App, avif_cmd: &Avif, code: KeyCode) -> bool {
         KeyCode::Char('r') | KeyCode::Enter if app.tab == Tab::Convert && app.is_idle() => {
             app.start_pipeline(avif_cmd);
         }
+        // Compare the file under the cursor with its AVIF in a window.
+        #[cfg(feature = "viewer")]
+        KeyCode::Char('v') if app.tab == Tab::Convert => app.open_viewer(),
         // Preview: terminal graphics, half blocks, off.
         KeyCode::Char('p') if app.tab == Tab::Convert => app.preview.next_mode(),
         // Stop.

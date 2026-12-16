@@ -17,6 +17,8 @@ mod isobmff;
 mod metric;
 mod name_fun;
 mod utils;
+#[cfg(feature = "viewer")]
+mod viewer;
 
 fn main() -> Result<()> {
     color_eyre::install()?;
@@ -32,6 +34,8 @@ fn main() -> Result<()> {
         }
         Commands::Avif(avif) => avif.run(&args)?,
         Commands::Watch(watch) => watch.run(&args)?,
+        #[cfg(feature = "viewer")]
+        Commands::Compare(compare) => compare.run(&args)?,
     }
 
     Ok(())
