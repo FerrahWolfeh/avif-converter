@@ -170,7 +170,7 @@ impl Convert {
                         });
                     }
                     // The window moves on to the file, unless the source
-                    // was removed (keep off): the live picture is the same.
+                    // was removed (--replace): the live picture is the same.
                     ConvEvent::Done {
                         path,
                         output: Some(output),

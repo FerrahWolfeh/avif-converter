@@ -204,7 +204,7 @@ impl ImageFile {
         self.bitmap.color().has_alpha() && self.bitmap.to_rgba8().pixels().any(|p| p.0[3] != 255)
     }
 
-    pub fn save_avif(&self, path: Option<PathBuf>, name: Name, keep: bool) -> Result<PathBuf> {
+    pub fn save_avif(&self, path: Option<PathBuf>, name: Name, replace: bool) -> Result<PathBuf> {
         let fname = name.generate_name(self);
         let binding = self.metadata.path.canonicalize()?;
         let fpath = binding.parent().unwrap();
@@ -228,8 +228,8 @@ impl ImageFile {
         // Atomically move the temporary file to the final target path.
         fs::rename(&temp_file_path, &target_path)?;
 
-        if !keep {
-            // If not keeping the original, remove it, unless it's the same as the target.
+        if replace {
+            // Remove the original, unless the AVIF was written over it.
             let canonical_target = target_path
                 .canonicalize()
                 .unwrap_or_else(|_| target_path.clone());

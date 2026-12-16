@@ -89,8 +89,8 @@ avif-converter --quality 85 --speed 6 input.png
 # Convert with specific bit depth (8, 10, or 12)
 avif-converter --bit-depth 12 input.png
 
-# Keep original files
-avif-converter --keep input.jpg
+# Delete the originals once converted (they are kept by default)
+avif-converter --replace input.jpg
 
 # Use specific thread count
 avif-converter --threads 4 /path/to/images/

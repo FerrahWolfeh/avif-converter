@@ -61,7 +61,7 @@ pub enum SettingsField {
     BitDepth,
     Threads,
     NameType,
-    Keep,
+    Replace,
     RemoveAlpha,
     Score,
 }
@@ -73,7 +73,7 @@ impl SettingsField {
         SettingsField::BitDepth,
         SettingsField::Threads,
         SettingsField::NameType,
-        SettingsField::Keep,
+        SettingsField::Replace,
         SettingsField::RemoveAlpha,
         SettingsField::Score,
     ];
@@ -85,7 +85,7 @@ impl SettingsField {
             SettingsField::BitDepth => "Bit Depth",
             SettingsField::Threads => "Threads",
             SettingsField::NameType => "Name Type",
-            SettingsField::Keep => "Keep Original",
+            SettingsField::Replace => "Replace Original",
             SettingsField::RemoveAlpha => "Remove Alpha",
             SettingsField::Score => "SSIMULACRA 2",
         }
@@ -156,7 +156,7 @@ pub struct ConvertSettings {
     pub grid: GridMode,
     pub threads: usize,
     pub name_type: Name,
-    pub keep: bool,
+    pub replace: bool,
     pub remove_alpha: bool,
     /// Compute the SSIMULACRA 2 score of each result.
     pub score: bool,
@@ -174,7 +174,7 @@ impl ConvertSettings {
             grid: encode.grid,
             threads: encode.threads,
             name_type: encode.name_type,
-            keep: encode.keep,
+            replace: encode.replace,
             remove_alpha: encode.remove_alpha,
             score: convert.score,
             priority: encode.priority,
@@ -381,7 +381,7 @@ impl App {
 
     /// Start encoding with the current settings.
     pub fn start_pipeline(&mut self, convert: &Convert) {
-        // Sources removed by a previous run (keep = off) can't be re-encoded.
+        // Sources removed by a previous run (replace on) can't be re-encoded.
         self.rows.retain(|r| r.path.is_file());
         self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
         self.rows
@@ -411,7 +411,7 @@ impl App {
             grid: s.grid,
             threads: s.threads,
             name_type: s.name_type,
-            keep: s.keep,
+            replace: s.replace,
             remove_alpha: s.remove_alpha,
             benchmark: convert.benchmark,
             output_file: convert.output_file.clone(),
@@ -593,7 +593,7 @@ impl App {
             RowState::Done { output: None, .. } => {
                 Some("Nothing to compare: benchmark mode saves no AVIF".into())
             }
-            RowState::Done { .. } => Some(format!("{} was removed (keep is off)", row.name)),
+            RowState::Done { .. } => Some(format!("{} was removed (replace is on)", row.name)),
             RowState::Encoding {
                 preview: Some(preview),
                 ..
@@ -630,7 +630,7 @@ impl App {
             SettingsField::NameType => {
                 self.settings.name_type = cycle_name(self.settings.name_type, 1)
             }
-            SettingsField::Keep => self.settings.keep = !self.settings.keep,
+            SettingsField::Replace => self.settings.replace = !self.settings.replace,
             SettingsField::RemoveAlpha => self.settings.remove_alpha = !self.settings.remove_alpha,
             SettingsField::Score => self.settings.score = !self.settings.score,
         }
@@ -657,7 +657,7 @@ impl App {
             SettingsField::NameType => {
                 self.settings.name_type = cycle_name(self.settings.name_type, -1)
             }
-            SettingsField::Keep => self.settings.keep = !self.settings.keep,
+            SettingsField::Replace => self.settings.replace = !self.settings.replace,
             SettingsField::RemoveAlpha => self.settings.remove_alpha = !self.settings.remove_alpha,
             SettingsField::Score => self.settings.score = !self.settings.score,
         }

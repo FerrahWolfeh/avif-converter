@@ -58,7 +58,8 @@ pub struct EncodeOpts {
     /// 0 = all available cores.
     pub threads: usize,
     pub name_type: Name,
-    pub keep: bool,
+    /// Delete each source once its AVIF is saved.
+    pub replace: bool,
     pub remove_alpha: bool,
     pub benchmark: bool,
     pub output_file: Option<PathBuf>,
@@ -81,7 +82,7 @@ impl EncodeOpts {
             grid: globals.grid,
             threads: globals.threads,
             name_type: globals.name_type,
-            keep: globals.keep,
+            replace: globals.replace,
             remove_alpha: globals.remove_alpha,
             benchmark: false,
             output_file: None,
@@ -202,7 +203,7 @@ fn encode_one(
         None
     } else {
         progress.set_saving();
-        Some(image.save_avif(opts.output_file.clone(), opts.name_type, opts.keep)?)
+        Some(image.save_avif(opts.output_file.clone(), opts.name_type, opts.replace)?)
     };
 
     Ok(ConvEvent::Done {

@@ -85,9 +85,10 @@ pub struct EncodeArgs {
     #[clap(short, long, value_enum, default_value_t = Name::MD5)]
     pub name_type: Name,
 
-    /// Keep the original file after conversion.
-    #[clap(short, long)]
-    pub keep: bool,
+    /// Delete each original once its AVIF is saved. Off by default: the
+    /// originals stay.
+    #[clap(long)]
+    pub replace: bool,
 
     /// Drop the alpha channel, making transparent images opaque.
     #[clap(long)]
