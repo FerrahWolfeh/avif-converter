@@ -281,7 +281,7 @@ impl PredictionMode {
   #[inline]
   fn get_mv_params<T: Pixel>(
     rec_plane: &Plane<T>, po: PlaneOffset, mv: MotionVector,
-  ) -> (i32, i32, PlaneSlice<T>) {
+  ) -> (i32, i32, PlaneSlice<'_, T>) {
     let &PlaneConfig { xdec, ydec, .. } = &rec_plane.cfg;
     let row_offset = mv.row as i32 >> (3 + ydec);
     let col_offset = mv.col as i32 >> (3 + xdec);
@@ -294,129 +294,8 @@ impl PredictionMode {
     (row_frac, col_frac, rec_plane.slice(qo).clamp().subslice(3, 3))
   }
 
-  /// Inter prediction with a single reference (i.e. not compound mode)
-  ///
-  /// # Panics
-  ///
-  /// - If called on an intra `PredictionMode`
-  pub fn predict_inter_single<T: Pixel>(
-    self, fi: &FrameInvariants<T>, tile_rect: TileRect, p: usize,
-    po: PlaneOffset, dst: &mut PlaneRegionMut<'_, T>, width: usize,
-    height: usize, ref_frame: RefType, mv: MotionVector,
-  ) {
-    assert!(!self.is_intra());
-    let frame_po = tile_rect.to_frame_plane_offset(po);
 
-    let mode = fi.default_filter;
 
-    if let Some(ref rec) =
-      fi.rec_buffer.frames[fi.ref_frames[ref_frame.to_index()] as usize]
-    {
-      let (row_frac, col_frac, src) =
-        PredictionMode::get_mv_params(&rec.frame.planes[p], frame_po, mv);
-      put_8tap(
-        dst,
-        src,
-        width,
-        height,
-        col_frac,
-        row_frac,
-        mode,
-        mode,
-        fi.sequence.bit_depth,
-        fi.cpu_feature_level,
-      );
-    }
-  }
-
-  /// Inter prediction with two references.
-  ///
-  /// # Panics
-  ///
-  /// - If called on an intra `PredictionMode`
-  pub fn predict_inter_compound<T: Pixel>(
-    self, fi: &FrameInvariants<T>, tile_rect: TileRect, p: usize,
-    po: PlaneOffset, dst: &mut PlaneRegionMut<'_, T>, width: usize,
-    height: usize, ref_frames: [RefType; 2], mvs: [MotionVector; 2],
-    buffer: &mut InterCompoundBuffers,
-  ) {
-    assert!(!self.is_intra());
-    let frame_po = tile_rect.to_frame_plane_offset(po);
-
-    let mode = fi.default_filter;
-
-    for i in 0..2 {
-      if let Some(ref rec) =
-        fi.rec_buffer.frames[fi.ref_frames[ref_frames[i].to_index()] as usize]
-      {
-        let (row_frac, col_frac, src) = PredictionMode::get_mv_params(
-          &rec.frame.planes[p],
-          frame_po,
-          mvs[i],
-        );
-        prep_8tap(
-          buffer.get_buffer_mut(i),
-          src,
-          width,
-          height,
-          col_frac,
-          row_frac,
-          mode,
-          mode,
-          fi.sequence.bit_depth,
-          fi.cpu_feature_level,
-        );
-      }
-    }
-    mc_avg(
-      dst,
-      buffer.get_buffer(0),
-      buffer.get_buffer(1),
-      width,
-      height,
-      fi.sequence.bit_depth,
-      fi.cpu_feature_level,
-    );
-  }
-
-  /// Inter prediction that determines whether compound mode is being used based
-  /// on the second [`RefType`] in [`ref_frames`].
-  pub fn predict_inter<T: Pixel>(
-    self, fi: &FrameInvariants<T>, tile_rect: TileRect, p: usize,
-    po: PlaneOffset, dst: &mut PlaneRegionMut<'_, T>, width: usize,
-    height: usize, ref_frames: [RefType; 2], mvs: [MotionVector; 2],
-    compound_buffer: &mut InterCompoundBuffers,
-  ) {
-    let is_compound = ref_frames[1] != RefType::INTRA_FRAME
-      && ref_frames[1] != RefType::NONE_FRAME;
-
-    if !is_compound {
-      self.predict_inter_single(
-        fi,
-        tile_rect,
-        p,
-        po,
-        dst,
-        width,
-        height,
-        ref_frames[0],
-        mvs[0],
-      )
-    } else {
-      self.predict_inter_compound(
-        fi,
-        tile_rect,
-        p,
-        po,
-        dst,
-        width,
-        height,
-        ref_frames,
-        mvs,
-        compound_buffer,
-      );
-    }
-  }
 }
 
 /// A pair of buffers holding the interpolation of two references. Use for

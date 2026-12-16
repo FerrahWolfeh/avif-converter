@@ -11,7 +11,6 @@ pub mod cdef;
 pub mod dist;
 pub mod ec;
 pub mod lrf;
-pub mod mc;
 pub mod predict;
 pub mod quantize;
 pub mod transform;

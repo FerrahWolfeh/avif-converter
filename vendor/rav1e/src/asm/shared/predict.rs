@@ -188,7 +188,7 @@ mod test {
     for p in plane.data_origin_mut() {
       *p = T::cast_from(random::<u16>() >> (16 - bit_depth));
     }
-    let luma = &plane.as_region();
+    let luma = &plane.region(crate::tiling::Area::StartingAt { x: 0, y: 0 });
 
     let mut ac_ref = Aligned::new([MaybeUninit::new(0x3333i16); 32 * 32]);
     let ac_ref = &mut ac_ref.data[..plane_bsize.area()];

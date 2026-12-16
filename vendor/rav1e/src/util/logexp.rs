@@ -223,30 +223,8 @@ pub const fn blog32(n: u32) -> i32 {
   (ipart << 24) + z as i32
 }
 
-/// Converts a Q57 fixed-point fraction to Q24 by rounding.
-pub const fn q57_to_q24(v: i64) -> i32 {
-  (((v >> 32) + 1) >> 1) as i32
-}
 
-/// Converts a Q24 fixed-point fraction to Q57.
-pub const fn q24_to_q57(v: i32) -> i64 {
-  (v as i64) << 33
-}
 
-/// Binary exponentiation of a `log_scale` with 24-bit fractional precision and
-///  saturation.
-/// `log_scale`: A binary logarithm in Q24 format.
-/// Returns the binary exponential in Q24 format, saturated to 2**47 - 1 if
-///  `log_scale` was too large.
-pub const fn bexp_q24(log_scale: i32) -> i64 {
-  if log_scale < 23 << 24 {
-    let ret = bexp64(((log_scale as i64) << 33) + q57(24));
-    if ret < (1i64 << 47) - 1 {
-      return ret;
-    }
-  }
-  (1i64 << 47) - 1
-}
 
 /// Polynomial approximation of a binary exponential.
 /// Q10 input, Q0 output.
@@ -313,34 +291,8 @@ mod test {
     }
   }
 
-  #[test]
-  fn blog32_vectors() {
-    assert_eq!(blog32(0), -1);
-    assert_eq!(blog32(1793), q57_to_q24(0x159dc71e24d32daf));
-  }
 
-  #[test]
-  fn bexp_q24_vectors() {
-    assert_eq!(bexp_q24(i32::MAX), (1i64 << 47) - 1);
-    assert_eq!(
-      (bexp_q24(q57_to_q24(0x159dc71e24d32daf)) + (1 << 24 >> 1)) >> 24,
-      1793
-    );
-  }
 
-  #[test]
-  fn blog32_bexp_q24_round_trip() {
-    for a in 1..=std::u16::MAX as u32 {
-      let b = (std::u32::MAX >> 9) / a;
-      let (log_a, log_b, log_ab) = (blog32(a), blog32(b), blog32(a * b));
-      assert!((log_a + log_b - log_ab).abs() < 4);
-      assert!((bexp_q24(log_a) - (i64::from(a) << 24)).abs() < (1 << 24 >> 1));
-      assert!(((bexp_q24(log_b) >> 24) - i64::from(b)).abs() < 128);
-      assert!(
-        ((bexp_q24(log_ab) >> 24) - i64::from(a) * i64::from(b)).abs() < 128
-      );
-    }
-  }
 
   #[test]
   fn blog32_q11_bexp32_q10_round_trip() {

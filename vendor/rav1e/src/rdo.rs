@@ -14,7 +14,6 @@ use std::fmt;
 use std::mem::MaybeUninit;
 
 use arrayvec::*;
-use itertools::izip;
 
 use crate::api::*;
 use crate::cdef::*;
@@ -26,26 +25,19 @@ use crate::ec::{Writer, WriterCounter, OD_BITRES};
 use crate::encode_block_with_modes;
 use crate::encoder::{FrameInvariants, IMPORTANCE_BLOCK_SIZE};
 use crate::frame::*;
-use crate::header::ReferenceMode;
 use crate::lrf::*;
 use crate::mc::MotionVector;
-use crate::me::estimate_motion;
-use crate::me::MVSamplingMode;
-use crate::me::MotionSearchResult;
-use crate::motion_compensate;
 use crate::partition::PartitionType::*;
 use crate::partition::RefType::*;
 use crate::partition::*;
 use crate::predict::{
-  luma_ac, AngleDelta, IntraEdgeFilterParameters, IntraParam, PredictionMode,
-  RAV1E_INTER_COMPOUND_MODES, RAV1E_INTER_MODES_MINIMAL, RAV1E_INTRA_MODES,
+  luma_ac, AngleDelta, IntraEdgeFilterParameters, IntraParam, PredictionMode, RAV1E_INTRA_MODES,
 };
 use crate::rdo_tables::*;
 use crate::tiling::*;
 use crate::transform::{TxSet, TxSize, TxType, RAV1E_TX_TYPES};
 use crate::util::{init_slice_repeat_mut, Aligned, Pixel};
 use crate::write_tx_blocks;
-use crate::write_tx_tree;
 use crate::Tune;
 use crate::{encode_block_post_cdef, encode_block_pre_cdef};
 
@@ -503,54 +495,6 @@ pub fn spatiotemporal_scale<T: Pixel>(
   DistortionScale(((sum + (den >> 1)) / den) as u32)
 }
 
-pub fn distortion_scale_for(
-  propagate_cost: f64, intra_cost: f64,
-) -> DistortionScale {
-  // The mbtree paper \cite{mbtree} uses the following formula:
-  //
-  //     QP_delta = -strength * log2(1 + (propagate_cost / intra_cost))
-  //
-  // Since this is H.264, this corresponds to the following quantizer:
-  //
-  //     Q' = Q * 2^(QP_delta/6)
-  //
-  // Since lambda is proportial to Q^2, this means we want to minimize:
-  //
-  //     D + lambda' * R
-  //   = D + 2^(QP_delta / 3) * lambda * R
-  //
-  // If we want to keep lambda fixed, we can instead scale distortion and
-  // minimize:
-  //
-  //     D * scale + lambda * R
-  //
-  // where:
-  //
-  //     scale = 2^(QP_delta / -3)
-  //           = (1 + (propagate_cost / intra_cost))^(strength / 3)
-  //
-  //  The original paper empirically chooses strength = 2.0, but strength = 1.0
-  //  seems to work best in rav1e currently, this may have something to do with
-  //  the fact that they use 16x16 blocks whereas our "importance blocks" are
-  //  8x8, but everything should be scale invariant here so that's weird.
-  //
-  // @article{mbtree,
-  //   title={A novel macroblock-tree algorithm for high-performance
-  //    optimization of dependent video coding in H.264/AVC},
-  //   author={Garrett-Glaser, Jason},
-  //   journal={Tech. Rep.},
-  //   year={2009},
-  //   url={https://pdfs.semanticscholar.org/032f/1ab7d9db385780a02eb2d579af8303b266d2.pdf}
-  // }
-
-  if intra_cost == 0. {
-    return DistortionScale::default(); // no scaling
-  }
-
-  let strength = 1.0; // empirical, see comment above
-  let frac = (intra_cost + propagate_cost) / intra_cost;
-  frac.powf(strength / 3.0).into()
-}
 
 /// Fixed point arithmetic version of distortion scale
 #[repr(transparent)]
@@ -728,29 +672,24 @@ pub fn rdo_tx_size_type<T: Pixel>(
   luma_mode: PredictionMode, ref_frames: [RefType; 2], mvs: [MotionVector; 2],
   skip: bool,
 ) -> (TxSize, TxType) {
-  let is_inter = !luma_mode.is_intra();
+  // avif-converter: key frames only, so `luma_mode` is intra.
+  debug_assert!(luma_mode.is_intra());
   let mut tx_size = max_txsize_rect_lookup[bsize as usize];
-
-  if fi.enable_inter_txfm_split && is_inter && !skip {
-    tx_size = sub_tx_size_map[tx_size as usize]; // Always choose one level split size
-  }
 
   let mut best_tx_type = TxType::DCT_DCT;
   let mut best_tx_size = tx_size;
   let mut best_rd = f64::MAX;
 
   let do_rdo_tx_size = fi.tx_mode_select
-    && fi.config.speed_settings.transform.rdo_tx_decision
-    && !is_inter;
+    && fi.config.speed_settings.transform.rdo_tx_decision;
   let rdo_tx_depth = if do_rdo_tx_size { 2 } else { 0 };
   let mut cw_checkpoint: Option<ContextWriterCheckpoint> = None;
 
   for _ in 0..=rdo_tx_depth {
-    let tx_set = get_tx_set(tx_size, is_inter, fi.use_reduced_tx_set);
+    let tx_set = get_tx_set(tx_size, false, fi.use_reduced_tx_set);
 
     let do_rdo_tx_type = tx_set > TxSet::TX_SET_DCTONLY
       && fi.config.speed_settings.transform.rdo_tx_decision
-      && !is_inter
       && !skip;
 
     if !do_rdo_tx_size && !do_rdo_tx_type {
@@ -801,55 +740,20 @@ pub fn rdo_tx_size_type<T: Pixel>(
   (best_tx_size, best_tx_type)
 }
 
-#[inline]
-const fn dmv_in_range(mv: MotionVector, ref_mv: MotionVector) -> bool {
-  let diff_row = mv.row as i32 - ref_mv.row as i32;
-  let diff_col = mv.col as i32 - ref_mv.col as i32;
-  diff_row >= MV_LOW
-    && diff_row <= MV_UPP
-    && diff_col >= MV_LOW
-    && diff_col <= MV_UPP
-}
 
 #[inline]
-#[profiling::function]
 fn luma_chroma_mode_rdo<T: Pixel>(
   luma_mode: PredictionMode, fi: &FrameInvariants<T>, bsize: BlockSize,
   tile_bo: TileBlockOffset, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, rdo_type: RDOType,
   cw_checkpoint: &ContextWriterCheckpoint, best: &mut PartitionParameters,
   mvs: [MotionVector; 2], ref_frames: [RefType; 2],
-  mode_set_chroma: &[PredictionMode], luma_mode_is_intra: bool,
-  mode_context: usize, mv_stack: &ArrayVec<CandidateMV, 9>,
-  angle_delta: AngleDelta,
+  mode_set_chroma: &[PredictionMode], angle_delta: AngleDelta,
 ) {
   let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
 
   let is_chroma_block =
     has_chroma(tile_bo, bsize, xdec, ydec, fi.sequence.chroma_sampling);
-
-  if !luma_mode_is_intra {
-    let ref_mvs = if mv_stack.is_empty() {
-      [MotionVector::default(); 2]
-    } else {
-      [mv_stack[0].this_mv, mv_stack[0].comp_mv]
-    };
-
-    if (luma_mode == PredictionMode::NEWMV
-      || luma_mode == PredictionMode::NEW_NEWMV
-      || luma_mode == PredictionMode::NEW_NEARESTMV)
-      && !dmv_in_range(mvs[0], ref_mvs[0])
-    {
-      return;
-    }
-
-    if (luma_mode == PredictionMode::NEW_NEWMV
-      || luma_mode == PredictionMode::NEAREST_NEWMV)
-      && !dmv_in_range(mvs[1], ref_mvs[1])
-    {
-      return;
-    }
-  }
 
   // Find the best chroma prediction mode for the current luma prediction mode
   let mut chroma_rdo = |skip: bool| -> bool {
@@ -877,8 +781,7 @@ fn luma_chroma_mode_rdo<T: Pixel>(
         }
 
         // TODO(yushin): luma and chroma would have different decision based on chroma format
-        let need_recon_pixel =
-          luma_mode_is_intra && tx_size.block_size() != bsize;
+        let need_recon_pixel = tx_size.block_size() != bsize;
 
         encode_block_pre_cdef(&fi.sequence, ts, cw, wr, bsize, tile_bo, skip);
         let (has_coeff, tx_dist) = encode_block_post_cdef(
@@ -897,8 +800,6 @@ fn luma_chroma_mode_rdo<T: Pixel>(
           CFLParams::default(),
           tx_size,
           tx_type,
-          mode_context,
-          mv_stack,
           rdo_type,
           need_recon_pixel,
           None,
@@ -945,12 +846,7 @@ fn luma_chroma_mode_rdo<T: Pixel>(
   };
 
   // Don't skip when using intra modes
-  let zero_distortion =
-    if !luma_mode_is_intra { chroma_rdo(true) } else { false };
-  // early skip
-  if !zero_distortion {
-    chroma_rdo(false);
-  }
+  chroma_rdo(false);
 }
 
 /// RDO-based mode decision
@@ -959,11 +855,9 @@ fn luma_chroma_mode_rdo<T: Pixel>(
 ///
 /// - If the best RD found is negative.
 ///   This should never happen and indicates a development error.
-#[profiling::function]
 pub fn rdo_mode_decision<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
-  inter_cfg: &InterConfig,
 ) -> PartitionParameters {
   let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
   let cw_checkpoint = cw.checkpoint(&tile_bo, fi.sequence.chroma_sampling);
@@ -976,22 +870,8 @@ pub fn rdo_mode_decision<T: Pixel>(
     RDOType::PixelDistRealRate
   };
 
-  let mut best = if fi.frame_type.has_inter() {
-    assert!(fi.frame_type != FrameType::KEY);
-
-    inter_frame_rdo_mode_decision(
-      fi,
-      ts,
-      cw,
-      bsize,
-      tile_bo,
-      inter_cfg,
-      &cw_checkpoint,
-      rdo_type,
-    )
-  } else {
-    PartitionParameters::default()
-  };
+  // avif-converter: key frames only, so no inter mode search.
+  let mut best = PartitionParameters::default();
 
   let is_chroma_block =
     has_chroma(tile_bo, bsize, xdec, ydec, fi.sequence.chroma_sampling);
@@ -1067,8 +947,6 @@ pub fn rdo_mode_decision<T: Pixel>(
           cfl,
           best.tx_size,
           best.tx_type,
-          0,
-          &[],
           rdo_type,
           true, // For CFL, luma should be always reconstructed.
           None,
@@ -1117,280 +995,7 @@ pub fn rdo_mode_decision<T: Pixel>(
   }
 }
 
-#[profiling::function]
-fn inter_frame_rdo_mode_decision<T: Pixel>(
-  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
-  cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
-  inter_cfg: &InterConfig, cw_checkpoint: &ContextWriterCheckpoint,
-  rdo_type: RDOType,
-) -> PartitionParameters {
-  let mut best = PartitionParameters::default();
 
-  // we can never have more than 7 reference frame sets
-  let mut ref_frames_set = ArrayVec::<_, 7>::new();
-  // again, max of 7 ref slots
-  let mut ref_slot_set = ArrayVec::<_, 7>::new();
-  // our implementation never returns more than 3 at the moment
-  let mut mvs_from_me = ArrayVec::<_, 3>::new();
-  let mut fwdref = None;
-  let mut bwdref = None;
-
-  for i in inter_cfg.allowed_ref_frames().iter().copied() {
-    // Don't search LAST3 since it's used only for probs
-    if i == LAST3_FRAME {
-      continue;
-    }
-
-    if !ref_slot_set.contains(&fi.ref_frames[i.to_index()]) {
-      if fwdref.is_none() && i.is_fwd_ref() {
-        fwdref = Some(ref_frames_set.len());
-      }
-      if bwdref.is_none() && i.is_bwd_ref() {
-        bwdref = Some(ref_frames_set.len());
-      }
-      ref_frames_set.push([i, NONE_FRAME]);
-      let slot_idx = fi.ref_frames[i.to_index()];
-      ref_slot_set.push(slot_idx);
-    }
-  }
-  assert!(!ref_frames_set.is_empty());
-
-  let mut inter_mode_set = ArrayVec::<(PredictionMode, usize), 20>::new();
-  let mut mvs_set = ArrayVec::<[MotionVector; 2], 20>::new();
-  let mut satds = ArrayVec::<u32, 20>::new();
-  let mut mv_stacks = ArrayVec::<_, 20>::new();
-  let mut mode_contexts = ArrayVec::<_, 7>::new();
-
-  for (i, &ref_frames) in ref_frames_set.iter().enumerate() {
-    let mut mv_stack = ArrayVec::<CandidateMV, 9>::new();
-    mode_contexts.push(cw.find_mvrefs(
-      tile_bo,
-      ref_frames,
-      &mut mv_stack,
-      bsize,
-      fi,
-      false,
-    ));
-
-    let mut pmv = [MotionVector::default(); 2];
-    if !mv_stack.is_empty() {
-      pmv[0] = mv_stack[0].this_mv;
-    }
-    if mv_stack.len() > 1 {
-      pmv[1] = mv_stack[1].this_mv;
-    }
-
-    let res = estimate_motion(
-      fi,
-      ts,
-      bsize.width(),
-      bsize.height(),
-      tile_bo,
-      ref_frames[0],
-      Some(pmv),
-      MVSamplingMode::CORNER { right: true, bottom: true },
-      false,
-      0,
-      None,
-    )
-    .unwrap_or_else(MotionSearchResult::empty);
-    let b_me = res.mv;
-
-    mvs_from_me.push([b_me, MotionVector::default()]);
-
-    for &x in RAV1E_INTER_MODES_MINIMAL {
-      inter_mode_set.push((x, i));
-    }
-    if !mv_stack.is_empty() {
-      inter_mode_set.push((PredictionMode::NEAR0MV, i));
-    }
-    if mv_stack.len() >= 2 {
-      inter_mode_set.push((PredictionMode::GLOBALMV, i));
-    }
-    let include_near_mvs = fi.config.speed_settings.motion.include_near_mvs;
-    if include_near_mvs {
-      if mv_stack.len() >= 3 {
-        inter_mode_set.push((PredictionMode::NEAR1MV, i));
-      }
-      if mv_stack.len() >= 4 {
-        inter_mode_set.push((PredictionMode::NEAR2MV, i));
-      }
-    }
-    let same_row_col = |x: &CandidateMV| {
-      x.this_mv.row == mvs_from_me[i][0].row
-        && x.this_mv.col == mvs_from_me[i][0].col
-    };
-    if !mv_stack
-      .iter()
-      .take(if include_near_mvs { 4 } else { 2 })
-      .any(same_row_col)
-      && (mvs_from_me[i][0].row != 0 || mvs_from_me[i][0].col != 0)
-    {
-      inter_mode_set.push((PredictionMode::NEWMV, i));
-    }
-
-    mv_stacks.push(mv_stack);
-  }
-
-  let sz = bsize.width_mi().min(bsize.height_mi());
-
-  // To use non single reference modes, block width and height must be greater than 4.
-  if fi.reference_mode != ReferenceMode::SINGLE && sz >= 2 {
-    // Adding compound candidate
-    if let Some(r0) = fwdref {
-      if let Some(r1) = bwdref {
-        let ref_frames = [ref_frames_set[r0][0], ref_frames_set[r1][0]];
-        ref_frames_set.push(ref_frames);
-        let mv0 = mvs_from_me[r0][0];
-        let mv1 = mvs_from_me[r1][0];
-        mvs_from_me.push([mv0, mv1]);
-        let mut mv_stack = ArrayVec::<CandidateMV, 9>::new();
-        mode_contexts.push(cw.find_mvrefs(
-          tile_bo,
-          ref_frames,
-          &mut mv_stack,
-          bsize,
-          fi,
-          true,
-        ));
-        for &x in RAV1E_INTER_COMPOUND_MODES {
-          // exclude any NEAR mode based on speed setting
-          if fi.config.speed_settings.motion.include_near_mvs
-            || !x.has_nearmv()
-          {
-            let mv_stack_idx = ref_frames_set.len() - 1;
-            // exclude NEAR modes if the mv_stack is too short
-            if !(x.has_nearmv() && x.ref_mv_idx() >= mv_stack.len()) {
-              inter_mode_set.push((x, mv_stack_idx));
-            }
-          }
-        }
-        mv_stacks.push(mv_stack);
-      }
-    }
-  }
-
-  let num_modes_rdo = if fi.config.speed_settings.prediction.prediction_modes
-    >= PredictionModesSetting::ComplexAll
-  {
-    inter_mode_set.len()
-  } else {
-    9 // This number is determined by AWCY test
-  };
-
-  inter_mode_set.iter().for_each(|&(luma_mode, i)| {
-    let mvs = match luma_mode {
-      PredictionMode::NEWMV | PredictionMode::NEW_NEWMV => mvs_from_me[i],
-      PredictionMode::NEARESTMV | PredictionMode::NEAREST_NEARESTMV => {
-        if !mv_stacks[i].is_empty() {
-          [mv_stacks[i][0].this_mv, mv_stacks[i][0].comp_mv]
-        } else {
-          [MotionVector::default(); 2]
-        }
-      }
-      PredictionMode::NEAR0MV | PredictionMode::NEAR_NEAR0MV => {
-        if mv_stacks[i].len() > 1 {
-          [mv_stacks[i][1].this_mv, mv_stacks[i][1].comp_mv]
-        } else {
-          [MotionVector::default(); 2]
-        }
-      }
-      PredictionMode::NEAR1MV
-      | PredictionMode::NEAR2MV
-      | PredictionMode::NEAR_NEAR1MV
-      | PredictionMode::NEAR_NEAR2MV => [
-        mv_stacks[i][luma_mode.ref_mv_idx()].this_mv,
-        mv_stacks[i][luma_mode.ref_mv_idx()].comp_mv,
-      ],
-      PredictionMode::NEAREST_NEWMV => {
-        [mv_stacks[i][0].this_mv, mvs_from_me[i][1]]
-      }
-      PredictionMode::NEW_NEARESTMV => {
-        [mvs_from_me[i][0], mv_stacks[i][0].comp_mv]
-      }
-      PredictionMode::GLOBALMV | PredictionMode::GLOBAL_GLOBALMV => {
-        [MotionVector::default(); 2]
-      }
-      _ => {
-        unimplemented!();
-      }
-    };
-    mvs_set.push(mvs);
-
-    // Calculate SATD for each mode
-    if num_modes_rdo != inter_mode_set.len() {
-      let tile_rect = ts.tile_rect();
-      let rec = &mut ts.rec.planes[0];
-      let po = tile_bo.plane_offset(rec.plane_cfg);
-      let mut rec_region =
-        rec.subregion_mut(Area::BlockStartingAt { bo: tile_bo.0 });
-
-      luma_mode.predict_inter(
-        fi,
-        tile_rect,
-        0,
-        po,
-        &mut rec_region,
-        bsize.width(),
-        bsize.height(),
-        ref_frames_set[i],
-        mvs,
-        &mut ts.inter_compound_buffers,
-      );
-
-      let plane_org = ts.input_tile.planes[0]
-        .subregion(Area::BlockStartingAt { bo: tile_bo.0 });
-      let plane_ref = rec_region.as_const();
-
-      let satd = get_satd(
-        &plane_org,
-        &plane_ref,
-        bsize.width(),
-        bsize.height(),
-        fi.sequence.bit_depth,
-        fi.cpu_feature_level,
-      );
-      satds.push(satd);
-    } else {
-      satds.push(0);
-    }
-  });
-
-  let mut sorted =
-    izip!(inter_mode_set, mvs_set, satds).collect::<ArrayVec<_, 20>>();
-  if num_modes_rdo != sorted.len() {
-    sorted.sort_by_key(|((_mode, _i), _mvs, satd)| *satd);
-  }
-
-  sorted.iter().take(num_modes_rdo).for_each(
-    |&((luma_mode, i), mvs, _satd)| {
-      let mode_set_chroma = ArrayVec::from([luma_mode]);
-
-      luma_chroma_mode_rdo(
-        luma_mode,
-        fi,
-        bsize,
-        tile_bo,
-        ts,
-        cw,
-        rdo_type,
-        cw_checkpoint,
-        &mut best,
-        mvs,
-        ref_frames_set[i],
-        &mode_set_chroma,
-        false,
-        mode_contexts[i],
-        &mv_stacks[i],
-        AngleDelta::default(),
-      );
-    },
-  );
-
-  best
-}
-
-#[profiling::function]
 fn intra_frame_rdo_mode_decision<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
@@ -1400,12 +1005,8 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
   let mut modes = ArrayVec::<_, INTRA_MODES>::new();
 
   // Reduce number of prediction modes at higher speed levels
-  let num_modes_rdo = if (fi.frame_type == FrameType::KEY
-    && fi.config.speed_settings.prediction.prediction_modes
-      >= PredictionModesSetting::ComplexKeyframes)
-    || (fi.frame_type.has_inter()
-      && fi.config.speed_settings.prediction.prediction_modes
-        >= PredictionModesSetting::ComplexAll)
+  let num_modes_rdo = if fi.config.speed_settings.prediction.prediction_modes
+    >= PredictionModesSetting::ComplexKeyframes
   {
     7
   } else {
@@ -1418,11 +1019,7 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
   {
     use crate::ec::cdf_to_pdf;
 
-    let probs_all = cdf_to_pdf(if fi.frame_type.has_inter() {
-      cw.get_cdf_intra_mode(bsize)
-    } else {
-      cw.get_cdf_intra_mode_kf(tile_bo)
-    });
+    let probs_all = cdf_to_pdf(cw.get_cdf_intra_mode_kf(tile_bo));
 
     modes.try_extend_from_slice(intra_mode_set).unwrap();
     modes.sort_by_key(|&a| !probs_all[a as usize]);
@@ -1528,9 +1125,6 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
       mvs,
       ref_frames,
       &mode_set_chroma,
-      true,
-      0,
-      &ArrayVec::<CandidateMV, 9>::new(),
       AngleDelta::default(),
     );
   });
@@ -1545,7 +1139,6 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
     let mvs = [MotionVector::default(); 2];
     let ref_frames = [INTRA_FRAME, NONE_FRAME];
     let mode_set_chroma = [best.pred_mode_chroma];
-    let mv_stack = ArrayVec::<_, 9>::new();
     let mut best_angle_delta = best.angle_delta;
     let mut angle_delta_rdo = |y, uv| -> AngleDelta {
       if best.angle_delta.y != y || best.angle_delta.uv != uv {
@@ -1562,9 +1155,6 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
           mvs,
           ref_frames,
           &mode_set_chroma,
-          true,
-          0,
-          &mv_stack,
           AngleDelta { y, uv },
         );
       }
@@ -1589,7 +1179,6 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
 /// # Panics
 ///
 /// - If the block size is invalid for subsampling.
-#[profiling::function]
 pub fn rdo_cfl_alpha<T: Pixel>(
   ts: &mut TileStateMut<'_, T>, tile_bo: TileBlockOffset, bsize: BlockSize,
   luma_tx_size: TxSize, fi: &FrameInvariants<T>,
@@ -1701,7 +1290,7 @@ pub fn rdo_cfl_alpha<T: Pixel>(
 pub fn rdo_tx_type_decision<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, cw_checkpoint: &mut Option<ContextWriterCheckpoint>,
-  mode: PredictionMode, ref_frames: [RefType; 2], mvs: [MotionVector; 2],
+  mode: PredictionMode, _ref_frames: [RefType; 2], _mvs: [MotionVector; 2],
   bsize: BlockSize, tile_bo: TileBlockOffset, tx_size: TxSize, tx_set: TxSet,
   tx_types: &[TxType], cur_best_rd: f64,
 ) -> (TxType, f64) {
@@ -1711,8 +1300,6 @@ pub fn rdo_tx_type_decision<T: Pixel>(
   let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
   let is_chroma_block =
     has_chroma(tile_bo, bsize, xdec, ydec, fi.sequence.chroma_sampling);
-
-  let is_inter = !mode.is_intra();
 
   if cw_checkpoint.is_none() {
     // Only run the first call
@@ -1726,7 +1313,7 @@ pub fn rdo_tx_type_decision<T: Pixel>(
   } else {
     RDOType::PixelDistRealRate
   };
-  let need_recon_pixel = tx_size.block_size() != bsize && !is_inter;
+  let need_recon_pixel = tx_size.block_size() != bsize;
 
   let mut first_iteration = true;
   for &tx_type in tx_types {
@@ -1735,51 +1322,26 @@ pub fn rdo_tx_type_decision<T: Pixel>(
       continue;
     }
 
-    if is_inter {
-      motion_compensate(
-        fi, ts, cw, mode, ref_frames, mvs, bsize, tile_bo, true,
-      );
-    }
-
     let mut wr = WriterCounter::new();
     let tell = wr.tell_frac();
-    let (_, tx_dist) = if is_inter {
-      write_tx_tree(
-        fi,
-        ts,
-        cw,
-        &mut wr,
-        mode,
-        0,
-        tile_bo,
-        bsize,
-        tx_size,
-        tx_type,
-        false,
-        true,
-        rdo_type,
-        need_recon_pixel,
-      )
-    } else {
-      write_tx_blocks(
-        fi,
-        ts,
-        cw,
-        &mut wr,
-        mode,
-        mode,
-        AngleDelta::default(),
-        tile_bo,
-        bsize,
-        tx_size,
-        tx_type,
-        false,
-        CFLParams::default(), // Unused.
-        true,
-        rdo_type,
-        need_recon_pixel,
-      )
-    };
+    let (_, tx_dist) = write_tx_blocks(
+      fi,
+      ts,
+      cw,
+      &mut wr,
+      mode,
+      mode,
+      AngleDelta::default(),
+      tile_bo,
+      bsize,
+      tx_size,
+      tx_type,
+      false,
+      CFLParams::default(), // Unused.
+      true,
+      rdo_type,
+      need_recon_pixel,
+    );
 
     let rate = wr.tell_frac() - tell;
     let distortion = if fi.use_tx_domain_distortion {
@@ -1848,12 +1410,11 @@ pub fn get_sub_partitions(
 #[inline(always)]
 fn rdo_partition_none<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
-  cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
-  inter_cfg: &InterConfig, child_modes: &mut ArrayVec<PartitionParameters, 4>,
+  cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset, child_modes: &mut ArrayVec<PartitionParameters, 4>,
 ) -> f64 {
   debug_assert!(tile_bo.0.x < ts.mi_width && tile_bo.0.y < ts.mi_height);
 
-  let mode = rdo_mode_decision(fi, ts, cw, bsize, tile_bo, inter_cfg);
+  let mode = rdo_mode_decision(fi, ts, cw, bsize, tile_bo);
   let cost = mode.rd_cost;
 
   child_modes.push(mode);
@@ -1866,7 +1427,7 @@ fn rdo_partition_none<T: Pixel>(
 fn rdo_partition_simple<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, w_pre_cdef: &mut W, w_post_cdef: &mut W,
-  bsize: BlockSize, tile_bo: TileBlockOffset, inter_cfg: &InterConfig,
+  bsize: BlockSize, tile_bo: TileBlockOffset,
   partition: PartitionType, rdo_type: RDOType, best_rd: f64,
   child_modes: &mut ArrayVec<PartitionParameters, 4>,
 ) -> Option<f64> {
@@ -1905,7 +1466,7 @@ fn rdo_partition_simple<T: Pixel, W: Writer>(
 
     if has_cols && has_rows {
       let mode_decision =
-        rdo_mode_decision(fi, ts, cw, subsize, offset, inter_cfg);
+        rdo_mode_decision(fi, ts, cw, subsize, offset);
 
       rd_cost_sum += mode_decision.rd_cost;
 
@@ -1945,13 +1506,12 @@ fn rdo_partition_simple<T: Pixel, W: Writer>(
 ///
 /// - If the best RD found is negative.
 ///   This should never happen, and indicates a development error.
-#[profiling::function]
 pub fn rdo_partition_decision<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, w_pre_cdef: &mut W, w_post_cdef: &mut W,
   bsize: BlockSize, tile_bo: TileBlockOffset,
   cached_block: &PartitionGroupParameters, partition_types: &[PartitionType],
-  rdo_type: RDOType, inter_cfg: &InterConfig,
+  rdo_type: RDOType,
 ) -> PartitionGroupParameters {
   let mut best_partition = cached_block.part_type;
   let mut best_rd = cached_block.rd_cost;
@@ -1977,7 +1537,6 @@ pub fn rdo_partition_decision<T: Pixel, W: Writer>(
           cw,
           bsize,
           tile_bo,
-          inter_cfg,
           &mut child_modes,
         ))
       }
@@ -1990,7 +1549,6 @@ pub fn rdo_partition_decision<T: Pixel, W: Writer>(
           w_post_cdef,
           bsize,
           tile_bo,
-          inter_cfg,
           partition,
           rdo_type,
           best_rd,
@@ -2023,7 +1581,6 @@ pub fn rdo_partition_decision<T: Pixel, W: Writer>(
   }
 }
 
-#[profiling::function]
 fn rdo_loop_plane_error<T: Pixel>(
   base_sbo: TileSuperBlockOffset, offset_sbo: TileSuperBlockOffset,
   sb_w: usize, sb_h: usize, fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>,
@@ -2100,7 +1657,6 @@ fn rdo_loop_plane_error<T: Pixel>(
 /// # Panics
 ///
 /// - If both CDEF and LRF are disabled.
-#[profiling::function]
 pub fn rdo_loop_decision<T: Pixel, W: Writer>(
   base_sbo: TileSuperBlockOffset, fi: &FrameInvariants<T>,
   ts: &mut TileStateMut<'_, T>, cw: &mut ContextWriter, w: &mut W,

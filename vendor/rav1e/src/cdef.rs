@@ -319,7 +319,6 @@ fn adjust_strength(strength: i32, var: i32) -> i32 {
   }
 }
 
-#[profiling::function]
 pub fn cdef_analyze_superblock_range<T: Pixel>(
   fi: &FrameInvariants<T>, in_frame: &Frame<T>, blocks: &TileBlocks<'_>,
   sb_w: usize, sb_h: usize,
@@ -334,7 +333,6 @@ pub fn cdef_analyze_superblock_range<T: Pixel>(
   ret
 }
 
-#[profiling::function]
 pub fn cdef_analyze_superblock<T: Pixel>(
   fi: &FrameInvariants<T>, in_frame: &Frame<T>, blocks: &TileBlocks<'_>,
   sbo: TileSuperBlockOffset,
@@ -395,7 +393,6 @@ pub fn cdef_analyze_superblock<T: Pixel>(
 /// # Panics
 ///
 /// - If called with invalid parameters
-#[profiling::function]
 pub fn cdef_filter_superblock<T: Pixel>(
   fi: &FrameInvariants<T>, input: &Frame<T>, output: &mut TileMut<'_, T>,
   blocks: &TileBlocks<'_>, tile_sbo: TileSuperBlockOffset, cdef_index: u8,
@@ -591,36 +588,6 @@ pub fn cdef_filter_superblock<T: Pixel>(
 //   tile boundary), the filtering process ignores input pixels that
 //   don't exist.
 
-#[profiling::function]
-pub fn cdef_filter_tile<T: Pixel>(
-  fi: &FrameInvariants<T>, input: &Frame<T>, tb: &TileBlocks,
-  output: &mut TileMut<'_, T>,
-) {
-  // Each filter block is 64x64, except right and/or bottom for non-multiple-of-64 sizes.
-  // FIXME: 128x128 SB support will break this, we need FilterBlockOffset etc.
-
-  // No need to guard against having fewer actual coded blocks than
-  // the output.rect() area.  Inner code already guards this case.
-  let fb_width = output.planes[0].rect().width.div_ceil(64);
-  let fb_height = output.planes[0].rect().height.div_ceil(64);
-
-  // should parallelize this
-  for fby in 0..fb_height {
-    for fbx in 0..fb_width {
-      // tile_sbo is treated as an offset into the Tiles' plane
-      // regions, not as an absolute offset in the visible frame.  The
-      // Tile's own offset is added to this in order to address into
-      // the input Frame.
-      let tile_sbo = TileSuperBlockOffset(SuperBlockOffset { x: fbx, y: fby });
-      let cdef_index = tb.get_cdef(tile_sbo);
-      let cdef_dirs = cdef_analyze_superblock(fi, input, tb, tile_sbo);
-
-      cdef_filter_superblock(
-        fi, input, output, tb, tile_sbo, cdef_index, &cdef_dirs,
-      );
-    }
-  }
-}
 
 /// avif-converter: [`cdef_filter_tile`] over a whole frame, in parallel:
 /// one row of filter blocks (64 luma rows) per rayon task.

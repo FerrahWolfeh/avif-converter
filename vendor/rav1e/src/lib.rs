@@ -64,8 +64,7 @@ mod rdo_tables;
 #[macro_use]
 mod util;
 mod cdef;
-#[doc(hidden)]
-pub mod context;
+mod context;
 mod deblock;
 mod encoder;
 mod entropymode;
@@ -78,8 +77,7 @@ mod recon_intra;
 mod scan_order;
 mod segmentation;
 mod stats;
-#[doc(hidden)]
-pub mod tiling;
+mod tiling;
 mod token_cdfs;
 
 mod api;
@@ -89,30 +87,8 @@ mod header;
 /// Commonly used types and traits.
 pub mod prelude {
   pub use crate::api::*;
-  pub use crate::encoder::{Sequence, Tune};
-  pub use crate::frame::{
-    Frame, Plane, PlaneConfig,
-  };
+  pub use crate::encoder::Tune;
+  pub use crate::frame::{Frame, Plane, PlaneConfig};
   pub use crate::partition::BlockSize;
-  pub use crate::predict::PredictionMode;
-  pub use crate::transform::TxType;
   pub use crate::util::{CastFromPrimitive, Pixel, PixelType};
 }
-
-/// Basic data structures
-pub mod data {
-  pub use crate::api::{ChromaticityPoint, FrameType};
-  pub use crate::frame::Frame;
-  pub use crate::stats::EncoderStats;
-  pub use crate::util::{CastFromPrimitive, Pixel, PixelType};
-}
-
-/// Encoder configuration and settings
-pub mod config {
-  pub use crate::api::{
-    Config, EncoderConfig, InvalidConfig, PredictionModesSetting,
-    SpeedSettings,
-  };
-  pub use crate::cpu_features::CpuFeatureLevel;
-}
-

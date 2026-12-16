@@ -23,5 +23,4 @@ mod util;
 pub use color::*;
 pub use config::*;
 pub use context::*;
-pub(crate) use internal::*;
 pub use util::*;

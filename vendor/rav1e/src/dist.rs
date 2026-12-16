@@ -24,11 +24,12 @@ pub(crate) mod rust {
   use crate::encoder::IMPORTANCE_BLOCK_SIZE;
   use crate::rdo::DistortionScale;
 
-  /// Compute the sum of absolute differences over a block.
+
+  /// Sum of absolute differences, used by `get_satd` on edge blocks.
   /// w and h can be at most 128, the size of the largest block.
-  pub fn get_sad<T: Pixel>(
+  fn get_sad<T: Pixel>(
     plane_org: &PlaneRegion<'_, T>, plane_ref: &PlaneRegion<'_, T>, w: usize,
-    h: usize, _bit_depth: usize, _cpu: CpuFeatureLevel,
+    h: usize,
   ) -> u32 {
     debug_assert!(w <= 128 && h <= 128);
     let plane_org =
@@ -182,9 +183,7 @@ pub(crate) mod rust {
 
         // Revert to sad on edge blocks (frame edges)
         if chunk_w != size || chunk_h != size {
-          sum += get_sad(
-            &chunk_org, &chunk_ref, chunk_w, chunk_h, _bit_depth, _cpu,
-          ) as u64;
+          sum += get_sad(&chunk_org, &chunk_ref, chunk_w, chunk_h) as u64;
           continue;
         }
 
@@ -411,65 +410,8 @@ pub mod test {
   }
 
   // Regression and validation test for SAD computation
-  fn get_sad_same_inner<T: Pixel>() {
-    // dynamic allocation: test
-    let blocks: Vec<(usize, usize, u32)> = vec![
-      (4, 4, 1912),
-      (4, 8, 4296),
-      (8, 4, 3496),
-      (8, 8, 7824),
-      (8, 16, 16592),
-      (16, 8, 14416),
-      (16, 16, 31136),
-      (16, 32, 60064),
-      (32, 16, 59552),
-      (32, 32, 120128),
-      (32, 64, 186688),
-      (64, 32, 250176),
-      (64, 64, 438912),
-      (64, 128, 654272),
-      (128, 64, 1016768),
-      (128, 128, 1689792),
-      (4, 16, 8680),
-      (16, 4, 6664),
-      (8, 32, 31056),
-      (32, 8, 27600),
-      (16, 64, 93344),
-      (64, 16, 116384),
-    ];
 
-    let bit_depth: usize = 8;
-    let (input_plane, rec_plane) = setup_planes::<T>();
 
-    for (w, h, distortion) in blocks {
-      let area = Area::StartingAt { x: 32, y: 40 };
-
-      let input_region = input_plane.region(area);
-      let rec_region = rec_plane.region(area);
-
-      assert_eq!(
-        distortion,
-        get_sad(
-          &input_region,
-          &rec_region,
-          w,
-          h,
-          bit_depth,
-          CpuFeatureLevel::default()
-        )
-      );
-    }
-  }
-
-  #[test]
-  fn get_sad_same_u8() {
-    get_sad_same_inner::<u8>();
-  }
-
-  #[test]
-  fn get_sad_same_u16() {
-    get_sad_same_inner::<u16>();
-  }
 
   fn get_satd_same_inner<T: Pixel>() {
     let blocks: Vec<(usize, usize, u32)> = vec![

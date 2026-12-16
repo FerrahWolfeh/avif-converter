@@ -7,7 +7,6 @@
 // Media Patent License 1.0 was not distributed with this source code in the
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
-use num_derive::FromPrimitive;
 
 use crate::context::SB_SIZE;
 use crate::mc::SUBPEL_FILTER_SIZE;
@@ -46,18 +45,6 @@ impl<T: Pixel> FrameAlloc for Frame<T> {
   }
 }
 
-/// Public Trait for calculating Padding
-pub(crate) trait FramePad {
-  fn pad(&mut self, w: usize, h: usize, planes: usize);
-}
-
-impl<T: Pixel> FramePad for Frame<T> {
-  fn pad(&mut self, w: usize, h: usize, planes: usize) {
-    for pli in 0..planes {
-      self.planes[pli].pad(w, h);
-    }
-  }
-}
 
 /// Public Trait for new Tile of a frame
 pub(crate) trait AsTile<T: Pixel> {

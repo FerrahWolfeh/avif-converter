@@ -9,7 +9,7 @@
 
 #[cfg(test)]
 pub mod test {
-  use crate::config::CpuFeatureLevel;
+  use crate::cpu_features::CpuFeatureLevel;
   use crate::dist::*;
   use crate::frame::*;
   use crate::partition::BlockSize;

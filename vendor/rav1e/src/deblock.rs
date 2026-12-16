@@ -7,7 +7,6 @@
 // Media Patent License 1.0 was not distributed with this source code in the
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
-use crate::api::FrameType;
 use crate::color::ChromaSampling::Cs400;
 use crate::context::*;
 use crate::encoder::FrameInvariants;
@@ -1290,7 +1289,6 @@ fn sse_h_edge<T: Pixel>(
 }
 
 // Deblocks all edges, vertical and horizontal, in a single plane
-#[profiling::function]
 pub fn deblock_plane<T: Pixel>(
   deblock: &DeblockState, p: &mut PlaneRegionMut<T>, pli: usize,
   blocks: &TileBlocks, crop_w: usize, crop_h: usize, bd: usize,
@@ -1520,7 +1518,6 @@ fn sse_plane<T: Pixel>(
 }
 
 // Deblocks all edges in all planes of a frame
-#[profiling::function]
 pub fn deblock_filter_frame<T: Pixel>(
   deblock: &DeblockState, tile: &mut TileMut<T>, blocks: &TileBlocks,
   crop_w: usize, crop_h: usize, bd: usize, planes: usize,
@@ -1596,7 +1593,6 @@ fn sse_optimize<T: Pixel>(
   level
 }
 
-#[profiling::function]
 pub fn deblock_filter_optimize<T: Pixel, U: Pixel>(
   fi: &FrameInvariants<T>, rec: &Tile<U>, input: &Tile<U>,
   blocks: &TileBlocks, crop_w: usize, crop_h: usize,
@@ -1606,25 +1602,13 @@ pub fn deblock_filter_optimize<T: Pixel, U: Pixel>(
     let level = clamp(
       match fi.sequence.bit_depth {
         8 => {
-          if fi.frame_type == FrameType::KEY {
-            (q * 17563 - 421_574 + (1 << 18 >> 1)) >> 18
-          } else {
-            (q * 6017 + 650_707 + (1 << 18 >> 1)) >> 18
-          }
+          (q * 17563 - 421_574 + (1 << 18 >> 1)) >> 18
         }
         10 => {
-          if fi.frame_type == FrameType::KEY {
-            ((q * 20723 + 4_060_632 + (1 << 20 >> 1)) >> 20) - 4
-          } else {
-            (q * 20723 + 4_060_632 + (1 << 20 >> 1)) >> 20
-          }
+          ((q * 20723 + 4_060_632 + (1 << 20 >> 1)) >> 20) - 4
         }
         12 => {
-          if fi.frame_type == FrameType::KEY {
-            ((q * 20723 + 16_242_526 + (1 << 22 >> 1)) >> 22) - 4
-          } else {
-            (q * 20723 + 16_242_526 + (1 << 22 >> 1)) >> 22
-          }
+          ((q * 20723 + 16_242_526 + (1 << 22 >> 1)) >> 22) - 4
         }
         _ => unreachable!(),
       },

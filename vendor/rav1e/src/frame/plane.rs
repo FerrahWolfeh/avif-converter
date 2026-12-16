@@ -13,7 +13,6 @@ use crate::util::*;
 pub use v_frame::plane::*;
 
 pub trait AsRegion<T: Pixel> {
-  fn as_region(&self) -> PlaneRegion<'_, T>;
   fn as_region_mut(&mut self) -> PlaneRegionMut<'_, T>;
   fn region_mut(&mut self, area: Area) -> PlaneRegionMut<'_, T>;
   fn region(&self, area: Area) -> PlaneRegion<'_, T>;
@@ -40,11 +39,6 @@ impl<T: Pixel> AsRegion<T> for Plane<T> {
       self.cfg.alloc_height - self.cfg.yorigin,
     );
     PlaneRegionMut::new(self, rect)
-  }
-
-  #[inline(always)]
-  fn as_region(&self) -> PlaneRegion<'_, T> {
-    PlaneRegion::new_from_plane(self)
   }
 
   #[inline(always)]
