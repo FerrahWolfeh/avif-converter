@@ -68,8 +68,6 @@ pub fn cdef_dist_kernel<T: Pixel>(
 
   let call_rust =
     || -> u32 { rust::cdef_dist_kernel(dst, src, w, h, bit_depth, cpu) };
-  #[cfg(feature = "check_asm")]
-  let ref_dist = call_rust();
 
   let (svar, dvar, sse) = match T::type_enum() {
     PixelType::U8 => {
@@ -113,12 +111,6 @@ pub fn cdef_dist_kernel<T: Pixel>(
   };
 
   let dist = apply_ssim_boost(sse, svar, dvar, bit_depth);
-  #[cfg(feature = "check_asm")]
-  assert_eq!(
-    dist, ref_dist,
-    "CDEF Distortion {}x{}: Assembly doesn't match reference code.",
-    w, h
-  );
 
   dist
 }

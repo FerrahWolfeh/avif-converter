@@ -193,87 +193,10 @@ fn strip_command() -> Option<String> {
   Some("strip".into())
 }
 
-#[cfg(feature = "asm")]
-fn build_asm_files() {
-  let mut config = "
-#define PRIVATE_PREFIX rav1e_
-#define ARCH_AARCH64 1
-#define ARCH_ARM 0
-#define CONFIG_LOG 1
-#define HAVE_ASM 1
-"
-  .to_owned();
-
-  if env::var("CARGO_CFG_TARGET_VENDOR").unwrap() == "apple" {
-    config += "#define PREFIX 1\n";
-  }
-  let out_dir = env::var("OUT_DIR").unwrap();
-  let dest_path = Path::new(&out_dir).join("config.h");
-  std::fs::write(&dest_path, config).expect("can write config.h");
-
-  let asm_files = &[
-    "src/arm/64/cdef.S",
-    "src/arm/64/cdef16.S",
-    "src/arm/64/cdef_dist.S",
-    "src/arm/64/mc.S",
-    "src/arm/64/mc16.S",
-    "src/arm/64/itx.S",
-    "src/arm/64/itx16.S",
-    "src/arm/64/ipred.S",
-    "src/arm/64/ipred16.S",
-    "src/arm/64/sad.S",
-    "src/arm/64/satd.S",
-    "src/arm/64/sse.S",
-    "src/arm/tables.S",
-  ];
-
-  if let Some((hash, hash_path)) =
-    hash_changed(asm_files, &out_dir, &dest_path)
-  {
-    cc::Build::new()
-      .files(asm_files)
-      .include(".")
-      .include(&out_dir)
-      .compile("rav1e-aarch64");
-
-    std::fs::write(hash_path, &hash[..]).unwrap();
-  } else {
-    println!("cargo:rustc-link-search={out_dir}");
-    println!("cargo:rustc-link-lib=static=rav1e-aarch64");
-  }
-  rerun_dir("src/arm");
-}
-
-#[allow(unused_variables)]
 fn main() {
-  built::write_built_file().expect("Failed to acquire build-time information");
-
-  let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
-  let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
-  // let env = env::var("CARGO_CFG_TARGET_ENV").unwrap();
-
   #[cfg(feature = "asm")]
-  {
-    if arch == "x86_64" {
-      println!("cargo:rustc-cfg={}", "nasm_x86_64");
-      build_nasm_files()
-    }
-    if arch == "aarch64" {
-      println!("cargo:rustc-cfg={}", "asm_neon");
-      build_asm_files()
-    }
+  if std::env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "x86_64" {
+    println!("cargo:rustc-cfg=nasm_x86_64");
+    build_nasm_files()
   }
-
-  if os == "windows" && cfg!(feature = "decode_test") {
-    panic!("Unsupported feature on this platform!");
-  }
-
-  println!("cargo:rustc-env=PROFILE={}", env::var("PROFILE").unwrap());
-  if let Ok(value) = env::var("CARGO_CFG_TARGET_FEATURE") {
-    println!("cargo:rustc-env=CARGO_CFG_TARGET_FEATURE={value}");
-  }
-  println!(
-    "cargo:rustc-env=CARGO_ENCODED_RUSTFLAGS={}",
-    env::var("CARGO_ENCODED_RUSTFLAGS").unwrap()
-  );
 }

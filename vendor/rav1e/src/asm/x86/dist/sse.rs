@@ -104,8 +104,6 @@ pub fn get_weighted_sse<T: Pixel>(
     rust::get_weighted_sse(dst, src, scale, scale_stride, w, h, bit_depth, cpu)
   };
 
-  #[cfg(feature = "check_asm")]
-  let ref_dist = call_rust();
 
   #[inline]
   const fn size_of_element<T: Sized>(_: &[T]) -> usize {
@@ -152,12 +150,6 @@ pub fn get_weighted_sse<T: Pixel>(
     }
   };
 
-  #[cfg(feature = "check_asm")]
-  assert_eq!(
-    dist, ref_dist,
-    "Weighted SSE {:?}: Assembly doesn't match reference code.",
-    bsize_opt
-  );
 
   dist
 }

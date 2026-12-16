@@ -49,7 +49,7 @@ pub fn dequantize<T: Coefficient>(
     );
   };
 
-  #[cfg(any(feature = "check_asm", test))]
+  #[cfg(test)]
   let mut ref_rcoeffs = {
     let area = av1_get_coded_tx_size(tx_size).area();
     let mut copy = vec![MaybeUninit::new(T::cast_from(0)); area];
@@ -80,7 +80,7 @@ pub fn dequantize<T: Coefficient>(
     PixelType::U16 => call_rust(rcoeffs),
   }
 
-  #[cfg(any(feature = "check_asm", test))]
+  #[cfg(test)]
   {
     let area = av1_get_coded_tx_size(tx_size).area();
     let rcoeffs = unsafe { slice_assume_init_mut(&mut rcoeffs[..area]) };

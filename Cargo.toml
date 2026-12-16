@@ -11,7 +11,7 @@ readme = ""
 
 [workspace]
 # python/: the Python module for the ComfyUI node, built with maturin.
-members = [".", "python"]
+members = [".", "python", "vendor/rav1e"]
 
 [lib]
 name = "avif_converter"

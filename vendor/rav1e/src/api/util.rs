@@ -9,7 +9,6 @@
 #![deny(missing_docs)]
 
 use crate::frame::*;
-use crate::serialize::{Deserialize, Serialize};
 use crate::stats::EncoderStats;
 use crate::util::Pixel;
 
@@ -75,31 +74,11 @@ impl Rational {
   }
 }
 
-#[cfg(feature = "serialize")]
-impl serde::Serialize for Rational {
-  fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-  where
-    S: serde::Serializer,
-  {
-    (self.num, self.den).serialize(serializer)
-  }
-}
 
-#[cfg(feature = "serialize")]
-impl<'a> serde::Deserialize<'a> for Rational {
-  fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-  where
-    D: serde::Deserializer<'a>,
-  {
-    let (num, den) = serde::Deserialize::deserialize(deserializer)?;
-
-    Ok(Rational::new(num, den))
-  }
-}
 
 /// Possible types of a frame.
 #[allow(dead_code, non_camel_case_types)]
-#[derive(Debug, Eq, PartialEq, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Eq, PartialEq, Clone, Copy)]
 #[repr(C)]
 pub enum FrameType {
   /// Key frame.
@@ -197,15 +176,13 @@ pub enum EncoderStatus {
 ///
 /// A packet contains one shown frame together with zero or more additional
 /// frames.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug)]
 pub struct Packet<T: Pixel> {
   /// The packet data.
   pub data: Vec<u8>,
   /// The reconstruction of the shown frame.
-  #[cfg_attr(feature = "serialize", serde(skip))]
   pub rec: Option<Arc<Frame<T>>>,
   /// The Reference Frame
-  #[cfg_attr(feature = "serialize", serde(skip))]
   pub source: Option<Arc<Frame<T>>>,
   /// The number of the input frame corresponding to the one shown frame in the
   /// TU stored in this packet. Since AV1 does not explicitly reorder frames,
@@ -220,7 +197,6 @@ pub struct Packet<T: Pixel> {
   /// Block-level encoding stats for the frame
   pub enc_stats: EncoderStats,
   /// Optional user-provided opaque data
-  #[cfg_attr(feature = "serialize", serde(skip))]
   pub opaque: Option<Opaque>,
 }
 

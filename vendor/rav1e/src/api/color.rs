@@ -7,14 +7,11 @@
 // Media Patent License 1.0 was not distributed with this source code in the
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
-use crate::serialize::*;
-use crate::wasm_bindgen::*;
 
 use arg_enum_proc_macro::ArgEnum;
 use num_derive::FromPrimitive;
 
 /// Sample position for subsampled chroma
-#[wasm_bindgen]
 #[derive(
   Copy,
   Clone,
@@ -22,8 +19,6 @@ use num_derive::FromPrimitive;
   PartialEq,
   Eq,
   FromPrimitive,
-  Serialize,
-  Deserialize,
   Default,
 )]
 #[repr(C)]
@@ -52,8 +47,6 @@ pub use v_frame::pixel::ChromaSampling;
   PartialEq,
   Eq,
   FromPrimitive,
-  Serialize,
-  Deserialize,
   Default,
 )]
 #[repr(C)]
@@ -96,8 +89,6 @@ pub enum ColorPrimaries {
   PartialEq,
   Eq,
   FromPrimitive,
-  Serialize,
-  Deserialize,
   Default,
 )]
 #[repr(C)]
@@ -150,8 +141,6 @@ pub enum TransferCharacteristics {
   PartialEq,
   Eq,
   FromPrimitive,
-  Serialize,
-  Deserialize,
   Default,
 )]
 #[repr(C)]
@@ -188,7 +177,7 @@ pub enum MatrixCoefficients {
 }
 
 /// Signal the content color description
-#[derive(Copy, Clone, Debug, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug)]
 pub struct ColorDescription {
   /// Color primaries.
   pub color_primaries: ColorPrimaries,
@@ -209,7 +198,6 @@ impl ColorDescription {
 /// Allowed pixel value range
 ///
 /// C.f. `VideoFullRangeFlag` variable specified in ISO/IEC 23091-4/ITU-T H.273
-#[wasm_bindgen]
 #[derive(
   ArgEnum,
   Debug,
@@ -218,8 +206,6 @@ impl ColorDescription {
   PartialEq,
   Eq,
   FromPrimitive,
-  Serialize,
-  Deserialize,
   Default,
 )]
 #[repr(C)]
@@ -234,7 +220,7 @@ pub enum PixelRange {
 /// High dynamic range content light level
 ///
 /// As defined by CEA-861.3, Appendix A.
-#[derive(Copy, Clone, Debug, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug)]
 pub struct ContentLight {
   /// Maximum content light level
   pub max_content_light_level: u16,
@@ -244,7 +230,7 @@ pub struct ContentLight {
 
 /// Chromaticity coordinates as defined by CIE 1931, expressed as 0.16
 /// fixed-point values.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct ChromaticityPoint {
   /// The X coordinate.
@@ -256,7 +242,7 @@ pub struct ChromaticityPoint {
 /// High dynamic range mastering display color volume
 ///
 /// As defined by CIE 1931
-#[derive(Copy, Clone, Debug, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug)]
 pub struct MasteringDisplay {
   /// Chromaticity coordinates in Red, Green, Blue order
   /// expressed as 0.16 fixed-point

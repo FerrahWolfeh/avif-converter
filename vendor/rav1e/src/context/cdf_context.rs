@@ -568,13 +568,6 @@ macro_rules! symbol_with_update {
     symbol_with_update!($self, $cdf);
   };
   ($self:ident, $cdf:expr) => {
-    #[cfg(feature = "desync_finder")]
-    {
-      let cdf: &[_] = $cdf;
-      if let Some(map) = $self.fc_map.as_ref() {
-        map.lookup(cdf.as_ptr() as usize);
-      }
-    }
   };
 }
 
@@ -692,8 +685,6 @@ pub struct ContextWriter<'a> {
   pub bc: BlockContext<'a>,
   pub fc: &'a mut CDFContext,
   pub fc_log: CDFContextLog,
-  #[cfg(feature = "desync_finder")]
-  pub fc_map: Option<FieldMap>, // For debugging purposes
 }
 
 impl<'a> ContextWriter<'a> {
@@ -705,15 +696,7 @@ impl<'a> ContextWriter<'a> {
       bc,
       fc,
       fc_log,
-      #[cfg(feature = "desync_finder")]
-      fc_map: Default::default(),
     };
-    #[cfg(feature = "desync_finder")]
-    {
-      if std::env::var_os("RAV1E_DEBUG").is_some() {
-        cw.fc_map = Some(FieldMap { map: cw.fc.build_map() });
-      }
-    }
 
     cw
   }
@@ -735,11 +718,5 @@ impl<'a> ContextWriter<'a> {
   pub fn rollback(&mut self, checkpoint: &ContextWriterCheckpoint) {
     self.fc_log.rollback(self.fc, &checkpoint.fc);
     self.bc.rollback(&checkpoint.bc);
-    #[cfg(feature = "desync_finder")]
-    {
-      if self.fc_map.is_some() {
-        self.fc_map = Some(FieldMap { map: self.fc.build_map() });
-      }
-    }
   }
 }

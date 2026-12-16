@@ -292,8 +292,6 @@ pub fn get_sad<T: Pixel>(
 
   let call_rust = || -> u32 { rust::get_sad(dst, src, w, h, bit_depth, cpu) };
 
-  #[cfg(feature = "check_asm")]
-  let ref_dist = call_rust();
 
   let dist = match (bsize_opt, T::type_enum()) {
     (Err(_), _) => call_rust(),
@@ -327,8 +325,6 @@ pub fn get_sad<T: Pixel>(
     }
   };
 
-  #[cfg(feature = "check_asm")]
-  assert_eq!(dist, ref_dist);
 
   dist
 }
@@ -346,8 +342,6 @@ pub fn get_satd<T: Pixel>(
 
   let call_rust = || -> u32 { rust::get_satd(dst, src, w, h, bit_depth, cpu) };
 
-  #[cfg(feature = "check_asm")]
-  let ref_dist = call_rust();
 
   let dist = match (bsize_opt, T::type_enum()) {
     (Err(_), _) => call_rust(),
@@ -382,8 +376,6 @@ pub fn get_satd<T: Pixel>(
     }
   };
 
-  #[cfg(feature = "check_asm")]
-  assert_eq!(dist, ref_dist);
 
   dist
 }

@@ -102,12 +102,6 @@ pub fn put_8tap<T: Pixel>(
       cpu,
     );
   };
-  #[cfg(feature = "check_asm")]
-  let ref_dst = {
-    let mut copy = dst.scratch_copy();
-    call_rust(&mut copy.as_region_mut());
-    copy
-  };
 
   // SAFETY: The assembly only supports even heights and valid uncropped
   //         widths
@@ -156,16 +150,6 @@ pub fn put_8tap<T: Pixel>(
       }
     }
   }
-  #[cfg(feature = "check_asm")]
-  {
-    for (dst_row, ref_row) in
-      dst.rows_iter().zip(ref_dst.as_region().rows_iter())
-    {
-      for (dst, reference) in dst_row.iter().zip(ref_row) {
-        assert_eq!(*dst, *reference);
-      }
-    }
-  }
 }
 
 /// # Panics
@@ -186,13 +170,6 @@ pub fn prep_8tap<T: Pixel>(
       tmp, src, width, height, col_frac, row_frac, mode_x, mode_y, bit_depth,
       cpu,
     );
-  };
-  #[cfg(feature = "check_asm")]
-  let ref_tmp = {
-    let mut copy = vec![0; width * height];
-    copy[..].copy_from_slice(&tmp[..width * height]);
-    call_rust(&mut copy);
-    copy
   };
 
   // SAFETY: The assembly only supports even heights and valid uncropped
@@ -241,10 +218,6 @@ pub fn prep_8tap<T: Pixel>(
       _ => call_rust(tmp),
     }
   }
-  #[cfg(feature = "check_asm")]
-  {
-    assert_eq!(&tmp[..width * height], &ref_tmp[..]);
-  }
 }
 
 /// # Panics
@@ -259,12 +232,6 @@ pub fn mc_avg<T: Pixel>(
 ) {
   let call_rust = |dst: &mut PlaneRegionMut<'_, T>| {
     rust::mc_avg(dst, tmp1, tmp2, width, height, bit_depth, cpu);
-  };
-  #[cfg(feature = "check_asm")]
-  let ref_dst = {
-    let mut copy = dst.scratch_copy();
-    call_rust(&mut copy.as_region_mut());
-    copy
   };
 
   // SAFETY: The assembly only supports even heights and valid uncropped
@@ -305,16 +272,6 @@ pub fn mc_avg<T: Pixel>(
         None => call_rust(dst),
       },
       _ => call_rust(dst),
-    }
-  }
-  #[cfg(feature = "check_asm")]
-  {
-    for (dst_row, ref_row) in
-      dst.rows_iter().zip(ref_dst.as_region().rows_iter())
-    {
-      for (dst, reference) in dst_row.iter().zip(ref_row) {
-        assert_eq!(*dst, *reference);
-      }
     }
   }
 }

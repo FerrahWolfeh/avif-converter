@@ -67,12 +67,6 @@ pub(crate) unsafe fn cdef_filter_block<T: Pixel>(
   if edges != CDEF_HAVE_ALL && matches!(T::type_enum(), PixelType::U16) {
     call_rust(dst);
   } else {
-    #[cfg(feature = "check_asm")]
-    let ref_dst = {
-      let mut copy = dst.scratch_copy();
-      call_rust(&mut copy.as_region_mut());
-      copy
-    };
     match T::type_enum() {
       PixelType::U8 => {
         match CDEF_FILTER_FNS[cpu.as_index()][decimate_index(xdec, ydec)] {
@@ -128,16 +122,6 @@ pub(crate) unsafe fn cdef_filter_block<T: Pixel>(
             );
           }
           None => call_rust(dst),
-        }
-      }
-    }
-    #[cfg(feature = "check_asm")]
-    {
-      for (dst_row, ref_row) in
-        dst.rows_iter().zip(ref_dst.as_region().rows_iter())
-      {
-        for (dst, reference) in dst_row.iter().zip(ref_row) {
-          assert_eq!(*dst, *reference);
         }
       }
     }
@@ -199,12 +183,6 @@ pub(crate) fn cdef_find_dir<T: Pixel>(
   let call_rust =
     |var: &mut u32| rust::cdef_find_dir::<T>(img, var, coeff_shift, cpu);
 
-  #[cfg(feature = "check_asm")]
-  let (ref_dir, ref_var) = {
-    let mut var: u32 = 0;
-    let dir = call_rust(&mut var);
-    (dir, var)
-  };
 
   let dir = match T::type_enum() {
     PixelType::U8 => {
@@ -239,11 +217,6 @@ pub(crate) fn cdef_find_dir<T: Pixel>(
     _ => call_rust(var),
   };
 
-  #[cfg(feature = "check_asm")]
-  {
-    assert_eq!(dir, ref_dir);
-    assert_eq!(*var, ref_var);
-  }
 
   dir
 }
