@@ -1,7 +1,7 @@
 //! Decode raw EXIF bytes (from an AVIF Exif item) into human-readable tag/value pairs.
 //! Uses the already-present `exif` crate — no additional dependency.
 
-use exif::{In, Reader, Tag};
+use exif::{In, Reader};
 
 /// Attempt to read EXIF tags from raw bytes.
 /// Returns an empty Vec on failure rather than an Err so callers can ignore missing EXIF.
@@ -26,17 +26,3 @@ pub fn decode_exif(raw: &[u8]) -> Result<Vec<(String, String)>, String> {
 
     Ok(tags)
 }
-
-/// Friendly display tag subset — the keys we always try to surface at the top.
-pub const PRIORITY_TAGS: &[Tag] = &[
-    Tag::Make,
-    Tag::Model,
-    Tag::Software,
-    Tag::DateTime,
-    Tag::ImageDescription,
-    Tag::Artist,
-    Tag::Copyright,
-    Tag::ExposureTime,
-    Tag::FNumber,
-    Tag::FocalLength,
-];

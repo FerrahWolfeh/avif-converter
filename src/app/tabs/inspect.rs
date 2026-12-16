@@ -205,6 +205,13 @@ fn box_summary(node: &FlatNode) -> String {
         }
         BoxDetail::Pitm { primary_id } => format!("item={primary_id}"),
         BoxDetail::Iloc { items } => format!("{} item(s)", items.len()),
+        BoxDetail::Ipma { entries } => format!("{} item(s)", entries.len()),
+        BoxDetail::Iref { refs } => refs
+            .iter()
+            .map(|r| format!("{} {}→{:?}", fourcc_str(&r.kind), r.from, r.to))
+            .collect::<Vec<_>>()
+            .join(" "),
+        BoxDetail::AuxC { urn } => urn.rsplit(':').next().unwrap_or_default().to_owned(),
         BoxDetail::Unknown => String::new(),
     }
 }
@@ -377,18 +384,41 @@ fn push_box_detail_lines(lines: &mut Vec<Line<'static>>, detail: &BoxDetail) {
         BoxDetail::Pitm { primary_id } => push_kv(lines, "primary_item", &primary_id.to_string()),
         BoxDetail::Iloc { items } => {
             for it in items {
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("  id={:<3} ", it.item_id),
-                        Style::default().fg(Color::Yellow),
-                    ),
-                    Span::styled(
-                        format!("off={} len={}", it.offset, it.length),
-                        Style::default().fg(Color::White),
-                    ),
-                ]));
+                let extents = it
+                    .extents
+                    .iter()
+                    .map(|(off, len)| format!("off={off} len={len}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let method = match it.construction_method {
+                    0 => "",
+                    1 => " (idat)",
+                    _ => " (item)",
+                };
+                push_item_line(lines, it.item_id, format!("{extents}{method}"));
             }
         }
+        BoxDetail::Ipma { entries } => {
+            for e in entries {
+                let props = e
+                    .props
+                    .iter()
+                    .map(|(i, essential)| format!("{i}{}", if *essential { "!" } else { "" }))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                push_item_line(lines, e.item_id, format!("props {props}"));
+            }
+        }
+        BoxDetail::Iref { refs } => {
+            for r in refs {
+                push_item_line(
+                    lines,
+                    r.from,
+                    format!("{} → {:?}", fourcc_str(&r.kind), r.to),
+                );
+            }
+        }
+        BoxDetail::AuxC { urn } => push_kv(lines, "aux_type", urn),
         BoxDetail::Unknown => {}
     }
 }
@@ -424,6 +454,17 @@ fn draw_exif_panel(f: &mut Frame, area: Rect, tags: &[(String, String)]) {
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
+
+fn fourcc_str(f: &[u8; 4]) -> &str {
+    std::str::from_utf8(f).unwrap_or("????")
+}
+
+fn push_item_line(lines: &mut Vec<Line<'static>>, id: u32, text: String) {
+    lines.push(Line::from(vec![
+        Span::styled(format!("  id={id:<3} "), Style::default().fg(Color::Yellow)),
+        Span::styled(text, Style::default().fg(Color::White)),
+    ]));
+}
 
 fn push_kv(lines: &mut Vec<Line<'static>>, key: &'static str, value: &str) {
     lines.push(Line::from(vec![
