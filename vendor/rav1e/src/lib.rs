@@ -42,9 +42,7 @@
 extern crate pretty_assertions;
 
 pub use crate::api::color;
-pub use crate::api::{
-  Config, Context, EncoderConfig, EncoderStatus, InvalidConfig, Packet,
-};
+pub use crate::api::{Config, Context, EncoderConfig, InvalidConfig};
 use crate::encoder::*;
 pub use crate::frame::Frame;
 pub use crate::util::{CastFromPrimitive, Pixel, PixelType};
@@ -93,7 +91,7 @@ pub mod prelude {
   pub use crate::api::*;
   pub use crate::encoder::{Sequence, Tune};
   pub use crate::frame::{
-    Frame, FrameParameters, FrameTypeOverride, Plane, PlaneConfig,
+    Frame, Plane, PlaneConfig,
   };
   pub use crate::partition::BlockSize;
   pub use crate::predict::PredictionMode;
@@ -103,23 +101,17 @@ pub mod prelude {
 
 /// Basic data structures
 pub mod data {
-  pub use crate::api::{
-    ChromaticityPoint, EncoderStatus, FrameType, Packet, Rational,
-  };
-  pub use crate::frame::{Frame, FrameParameters};
+  pub use crate::api::{ChromaticityPoint, FrameType};
+  pub use crate::frame::Frame;
   pub use crate::stats::EncoderStats;
   pub use crate::util::{CastFromPrimitive, Pixel, PixelType};
 }
 
 /// Encoder configuration and settings
 pub mod config {
-  pub use crate::api::config::{
-    GrainTableSegment, NoiseGenArgs, TransferFunction, NUM_UV_COEFFS,
-    NUM_UV_POINTS, NUM_Y_COEFFS, NUM_Y_POINTS,
-  };
   pub use crate::api::{
     Config, EncoderConfig, InvalidConfig, PredictionModesSetting,
-    RateControlConfig, RateControlError, RateControlSummary, SpeedSettings,
+    SpeedSettings,
   };
   pub use crate::cpu_features::CpuFeatureLevel;
 }

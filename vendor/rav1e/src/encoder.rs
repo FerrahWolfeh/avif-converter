@@ -122,8 +122,6 @@ pub struct Sequence {
   pub chroma_sample_position: ChromaSamplePosition,
   pub pixel_range: PixelRange,
   pub color_description: Option<ColorDescription>,
-  pub mastering_display: Option<MasteringDisplay>,
-  pub content_light: Option<ContentLight>,
   pub max_frame_width: u32,
   pub max_frame_height: u32,
   pub frame_id_numbers_present_flag: bool,
@@ -189,10 +187,7 @@ pub struct Sequence {
   pub level_idx: [u8; MAX_NUM_OPERATING_POINTS],
   /// `seq_tier` in the spec. One bit: 0 or 1.
   pub tier: [usize; MAX_NUM_OPERATING_POINTS],
-  pub film_grain_params_present: bool,
-  pub timing_info_present: bool,
   pub tiling: TilingInfo,
-  pub time_base: Rational,
 }
 
 impl Sequence {
@@ -229,7 +224,9 @@ impl Sequence {
     let enable_restoration_filters = config.width >= 32 && config.height >= 32;
     let use_128x128_superblock = false;
 
-    let frame_rate = config.frame_rate();
+    // avif-converter: rav1e took this from the time base; still pictures
+    // were encoded with a time base of 1/1.
+    let frame_rate = 1.0;
     let sb_size_log2 = Self::sb_size_log2(use_128x128_superblock);
 
     let mut tiling = TilingInfo::from_target_tiles(
@@ -283,8 +280,6 @@ impl Sequence {
       chroma_sample_position: config.chroma_sample_position,
       pixel_range: config.pixel_range,
       color_description: config.color_description,
-      mastering_display: config.mastering_display,
-      content_light: config.content_light,
       max_frame_width: config.width as u32,
       max_frame_height: config.height as u32,
       frame_id_numbers_present_flag: false,
@@ -292,16 +287,16 @@ impl Sequence {
       delta_frame_id_length: DELTA_FRAME_ID_LENGTH,
       use_128x128_superblock,
       order_hint_bits_minus_1: 5,
-      force_screen_content_tools: if config.still_picture { 2 } else { 0 },
+      force_screen_content_tools: 2,
       force_integer_mv: 2,
-      still_picture: config.still_picture,
-      reduced_still_picture_hdr: config.still_picture,
+      still_picture: true,
+      reduced_still_picture_hdr: true,
       enable_filter_intra: false,
       enable_intra_edge_filter: true,
       enable_interintra_compound: false,
       enable_masked_compound: false,
       enable_dual_filter: false,
-      enable_order_hint: !config.still_picture,
+      enable_order_hint: false,
       enable_jnt_comp: false,
       enable_ref_frame_mvs: false,
       enable_warped_motion: false,
@@ -317,13 +312,6 @@ impl Sequence {
       decoder_model_info_present_flag: false,
       level_idx,
       tier,
-      film_grain_params_present: config
-        .film_grain_params
-        .as_ref()
-        .map(|entries| !entries.is_empty())
-        .unwrap_or(false),
-      timing_info_present: config.enable_timing_info,
-      time_base: config.time_base,
     }
   }
 
@@ -648,7 +636,6 @@ pub struct FrameInvariants<T: Pixel> {
   pub enable_inter_txfm_split: bool,
   pub default_filter: FilterMode,
   pub enable_segmentation: bool,
-  pub t35_metadata: Box<[T35]>,
   /// Target CPU feature level.
   pub cpu_feature_level: crate::cpu_features::CpuFeatureLevel,
 
@@ -786,7 +773,7 @@ impl<T: Pixel> FrameInvariants<T> {
     let frame_size_override_flag = width as u32 != sequence.max_frame_width
       || height as u32 != sequence.max_frame_height;
 
-    let (render_width, render_height) = config.render_size();
+    let (render_width, render_height) = (config.width, config.height);
     let render_and_frame_size_different =
       render_width != width || render_height != height;
 
@@ -885,7 +872,6 @@ impl<T: Pixel> FrameInvariants<T> {
         .speed_settings
         .transform
         .enable_inter_tx_split,
-      t35_metadata: Box::new([]),
       sequence,
       config,
       coded_frame_data: None,
@@ -894,14 +880,13 @@ impl<T: Pixel> FrameInvariants<T> {
 
   pub fn new_key_frame(
     config: Arc<EncoderConfig>, sequence: Arc<Sequence>,
-    gop_input_frameno_start: u64, t35_metadata: Box<[T35]>,
+    gop_input_frameno_start: u64,
   ) -> Self {
     let tx_mode_select = config.speed_settings.transform.rdo_tx_decision;
     let mut fi = Self::new(config, sequence);
     fi.input_frameno = gop_input_frameno_start;
     fi.tx_mode_select = tx_mode_select;
     fi.coded_frame_data = Some(CodedFrameData::new(&fi));
-    fi.t35_metadata = t35_metadata;
     fi
   }
 
@@ -911,7 +896,6 @@ impl<T: Pixel> FrameInvariants<T> {
     previous_coded_fi: &Self, inter_cfg: &InterConfig,
     gop_input_frameno_start: u64, output_frameno_in_gop: u64,
     next_keyframe_input_frameno: u64, error_resilient: bool,
-    t35_metadata: Box<[T35]>,
   ) -> Option<Self> {
     let input_frameno = inter_cfg
       .get_input_frameno(output_frameno_in_gop, gop_input_frameno_start);
@@ -969,7 +953,6 @@ impl<T: Pixel> FrameInvariants<T> {
     // this is the slot that the current frame is going to be saved into
     let slot_idx = inter_cfg.get_slot_idx(fi.pyramid_level, fi.order_hint);
     fi.show_frame = inter_cfg.get_show_frame(fi.idx_in_group_output);
-    fi.t35_metadata = if fi.show_frame { t35_metadata } else { Box::new([]) };
     fi.frame_to_show_map_idx = slot_idx;
     fi.refresh_frame_flags = if fi.frame_type == FrameType::SWITCH {
       ALL_REF_FRAMES_MASK
@@ -1047,19 +1030,6 @@ impl<T: Pixel> FrameInvariants<T> {
     fi.input_frameno = input_frameno;
     fi.me_range_scale = (inter_cfg.group_input_len >> fi.pyramid_level) as u8;
 
-    if fi.show_frame || fi.showable_frame {
-      let cur_frame_time = fi.frame_timestamp();
-      // Increment the film grain seed for the next frame
-      if let Some(params) =
-        Arc::make_mut(&mut fi.config).get_film_grain_mut_at(cur_frame_time)
-      {
-        params.random_seed = params.random_seed.wrapping_add(3248);
-        if params.random_seed == 0 {
-          params.random_seed = DEFAULT_GRAIN_SEED;
-        }
-      }
-    }
-
     Some(fi)
   }
 
@@ -1135,7 +1105,6 @@ impl<T: Pixel> FrameInvariants<T> {
       enable_inter_txfm_split: self.enable_inter_txfm_split,
       default_filter: self.default_filter,
       enable_segmentation: self.enable_segmentation,
-      t35_metadata: self.t35_metadata.clone(),
       cpu_feature_level: self.cpu_feature_level,
     }
   }
@@ -1212,22 +1181,6 @@ impl<T: Pixel> FrameInvariants<T> {
   pub fn sb_size_log2(&self) -> usize {
     self.sequence.tiling.sb_size_log2
   }
-
-  pub fn film_grain_params(&self) -> Option<&GrainTableSegment> {
-    if !(self.show_frame || self.showable_frame) {
-      return None;
-    }
-    let cur_frame_time = self.frame_timestamp();
-    self.config.get_film_grain_at(cur_frame_time)
-  }
-
-  pub fn frame_timestamp(&self) -> u64 {
-    // I don't know why this is the base unit for a timestamp but it is. 1/10000000 of a second.
-    const TIMESTAMP_BASE_UNIT: u64 = 10_000_000;
-
-    self.input_frameno * TIMESTAMP_BASE_UNIT * self.sequence.time_base.num
-      / self.sequence.time_base.den
-  }
 }
 
 impl<T: Pixel> fmt::Display for FrameInvariants<T> {
@@ -1273,26 +1226,6 @@ fn write_key_frame_obus<T: Pixel>(
 
   packet.write_all(&buf2).unwrap();
   buf2.clear();
-
-  if fi.sequence.content_light.is_some() {
-    let mut bw1 = BitWriter::endian(&mut buf1, BigEndian);
-    bw1.write_sequence_metadata_obu(
-      ObuMetaType::OBU_META_HDR_CLL,
-      &fi.sequence,
-    )?;
-    packet.write_all(&buf1).unwrap();
-    buf1.clear();
-  }
-
-  if fi.sequence.mastering_display.is_some() {
-    let mut bw1 = BitWriter::endian(&mut buf1, BigEndian);
-    bw1.write_sequence_metadata_obu(
-      ObuMetaType::OBU_META_HDR_MDCV,
-      &fi.sequence,
-    )?;
-    packet.write_all(&buf1).unwrap();
-    buf1.clear();
-  }
 
   Ok(())
 }
@@ -3768,14 +3701,6 @@ pub fn encode_show_existing_frame<T: Pixel>(
     write_key_frame_obus(&mut packet, fi, obu_extension).unwrap();
   }
 
-  for t35 in fi.t35_metadata.iter() {
-    let mut t35_buf = Vec::new();
-    let mut t35_bw = BitWriter::endian(&mut t35_buf, BigEndian);
-    t35_bw.write_t35_metadata_obu(t35).unwrap();
-    packet.write_all(&t35_buf).unwrap();
-    t35_buf.clear();
-  }
-
   let mut buf1 = Vec::new();
   let mut buf2 = Vec::new();
   {
@@ -3847,14 +3772,6 @@ pub fn encode_frame<T: Pixel>(
 
   if fi.frame_type == FrameType::KEY {
     write_key_frame_obus(&mut packet, fi, obu_extension).unwrap();
-  }
-
-  for t35 in fi.t35_metadata.iter() {
-    let mut t35_buf = Vec::new();
-    let mut t35_bw = BitWriter::endian(&mut t35_buf, BigEndian);
-    t35_bw.write_t35_metadata_obu(t35).unwrap();
-    packet.write_all(&t35_buf).unwrap();
-    t35_buf.clear();
   }
 
   let mut buf1 = Vec::new();

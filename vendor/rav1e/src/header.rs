@@ -141,9 +141,6 @@ pub trait UncompressedHeader {
   fn write_obu_header(
     &mut self, obu_type: ObuType, obu_extension: u32,
   ) -> io::Result<()>;
-  fn write_sequence_metadata_obu(
-    &mut self, obu_meta_type: ObuMetaType, seq: &Sequence,
-  ) -> io::Result<()>;
   fn write_sequence_header_obu<T: Pixel>(
     &mut self, fi: &FrameInvariants<T>,
   ) -> io::Result<()>;
@@ -155,7 +152,6 @@ pub trait UncompressedHeader {
     &mut self, fi: &FrameInvariants<T>,
   ) -> io::Result<()>;
   fn write_color_config(&mut self, seq: &Sequence) -> io::Result<()>;
-  fn write_t35_metadata_obu(&mut self, t35: &T35) -> io::Result<()>;
   // End of OBU Headers
 
   fn write_max_frame_size<T: Pixel>(
@@ -208,73 +204,6 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
     Ok(())
   }
 
-  fn write_sequence_metadata_obu(
-    &mut self, obu_meta_type: ObuMetaType, seq: &Sequence,
-  ) -> io::Result<()> {
-    // header
-    self.write_obu_header(ObuType::OBU_METADATA, 0)?;
-
-    // uleb128() - length
-    // we use a constant value to avoid computing the OBU size every time
-    // since it is fixed (depending on the metadata)
-    // +2 is for the metadata_type field and the trailing bits byte
-    self.write_uleb128(obu_meta_type.size() + 2)?;
-
-    // uleb128() - metadata_type (1 byte)
-    self.write_uleb128(obu_meta_type as u64)?;
-
-    match obu_meta_type {
-      ObuMetaType::OBU_META_HDR_CLL => {
-        let cll = seq.content_light.unwrap();
-        self.write::<16, u16>(cll.max_content_light_level)?;
-        self.write::<16, u16>(cll.max_frame_average_light_level)?;
-      }
-      ObuMetaType::OBU_META_HDR_MDCV => {
-        let mdcv = seq.mastering_display.unwrap();
-        for i in 0..3 {
-          self.write::<16, u16>(mdcv.primaries[i].x)?;
-          self.write::<16, u16>(mdcv.primaries[i].y)?;
-        }
-
-        self.write::<16, u16>(mdcv.white_point.x)?;
-        self.write::<16, u16>(mdcv.white_point.y)?;
-
-        self.write::<32, u32>(mdcv.max_luminance)?;
-        self.write::<32, u32>(mdcv.min_luminance)?;
-      }
-      _ => {}
-    }
-
-    // trailing bits (1 byte)
-    self.write_bit(true)?;
-    self.byte_align()?;
-
-    Ok(())
-  }
-
-  fn write_t35_metadata_obu(&mut self, t35: &T35) -> io::Result<()> {
-    self.write_obu_header(ObuType::OBU_METADATA, 0)?;
-
-    // metadata type + country code + optional extension + trailing bits
-    self.write_uleb128(
-      t35.data.len() as u64 + if t35.country_code == 0xFF { 4 } else { 3 },
-    )?;
-
-    self.write_uleb128(ObuMetaType::OBU_META_ITUT_T35 as u64)?;
-
-    self.write::<8, u8>(t35.country_code)?;
-    if t35.country_code == 0xFF {
-      self.write::<8, u8>(t35.country_code_extension_byte)?;
-    }
-    self.write_bytes(&t35.data)?;
-
-    // trailing bits (1 byte)
-    self.write_bit(true)?;
-    self.byte_align()?;
-
-    Ok(())
-  }
-
   fn write_sequence_header_obu<T: Pixel>(
     &mut self, fi: &FrameInvariants<T>,
   ) -> io::Result<()> {
@@ -286,40 +215,20 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
     self.write_bit(fi.sequence.still_picture)?; // still_picture
     self.write_bit(fi.sequence.reduced_still_picture_hdr)?; // reduced_still_picture_header
 
+    // avif-converter: always a reduced still picture header.
+    assert!(fi.sequence.reduced_still_picture_hdr);
     assert!(fi.sequence.level_idx[0] <= 31);
-    if fi.sequence.reduced_still_picture_hdr {
-      assert!(!fi.sequence.timing_info_present);
-      assert!(!fi.sequence.decoder_model_info_present_flag);
-      assert_eq!(fi.sequence.operating_points_cnt_minus_1, 0);
-      assert_eq!(fi.sequence.operating_point_idc[0], 0);
-      self.write::<5, u8>(fi.sequence.level_idx[0])?; // level
-      assert_eq!(fi.sequence.tier[0], 0);
-    } else {
-      self.write_bit(fi.sequence.timing_info_present)?; // timing info present
-
-      if fi.sequence.timing_info_present {
-        self.write::<32, u64>(fi.sequence.time_base.num)?;
-        self.write::<32, u64>(fi.sequence.time_base.den)?;
-
-        self.write_bit(true)?; // equal picture interval
-        self.write_bit(true)?; // zero interval
-        self.write_bit(false)?; // decoder model info present flag
-      }
-
-      self.write_bit(false)?; // initial display delay present flag
-      self.write::<5, u8>(0)?; // one operating point
-      self.write::<12, u16>(0)?; // idc
-      self.write::<5, u8>(fi.sequence.level_idx[0])?; // level
-      if fi.sequence.level_idx[0] > 7 {
-        self.write::<1, u8>(0)?; // tier
-      }
-    }
+    assert!(!fi.sequence.decoder_model_info_present_flag);
+    assert_eq!(fi.sequence.operating_points_cnt_minus_1, 0);
+    assert_eq!(fi.sequence.operating_point_idc[0], 0);
+    self.write::<5, u8>(fi.sequence.level_idx[0])?; // level
+    assert_eq!(fi.sequence.tier[0], 0);
 
     self.write_sequence_header(fi)?;
 
     self.write_color_config(&fi.sequence)?;
 
-    self.write_bit(fi.sequence.film_grain_params_present)?;
+    self.write_bit(false)?; // film_grain_params_present
 
     Ok(())
   }
@@ -836,104 +745,7 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
       }
     }
 
-    if fi.sequence.film_grain_params_present {
-      if let Some(grain_params) = fi.film_grain_params() {
-        // Apply grain
-        self.write_bit(true)?;
-        self.write::<16, u16>(grain_params.random_seed)?;
-        if fi.frame_type == FrameType::INTER {
-          // For the purposes of photon noise,
-          // it's simpler to always update the params,
-          // and the output will be the same.
-          self.write_bit(true)?;
-        }
-
-        self.write::<4, u8>(grain_params.scaling_points_y.len() as u8)?;
-        for point in &grain_params.scaling_points_y {
-          self.write::<8, u8>(point[0])?;
-          self.write::<8, u8>(point[1])?;
-        }
-
-        let chroma_scaling_from_luma =
-          if fi.sequence.chroma_sampling != ChromaSampling::Cs400 {
-            self.write_bit(grain_params.chroma_scaling_from_luma)?;
-            grain_params.chroma_scaling_from_luma
-          } else {
-            false
-          };
-        if !(fi.sequence.chroma_sampling == ChromaSampling::Cs400
-          || chroma_scaling_from_luma
-          || (fi.sequence.chroma_sampling == ChromaSampling::Cs420
-            && grain_params.scaling_points_y.is_empty()))
-        {
-          self.write::<4, u8>(grain_params.scaling_points_cb.len() as u8)?;
-          for point in &grain_params.scaling_points_cb {
-            self.write::<8, u8>(point[0])?;
-            self.write::<8, u8>(point[1])?;
-          }
-          self.write::<4, u8>(grain_params.scaling_points_cr.len() as u8)?;
-          for point in &grain_params.scaling_points_cr {
-            self.write::<8, u8>(point[0])?;
-            self.write::<8, u8>(point[1])?;
-          }
-        }
-
-        self.write::<2, u8>(grain_params.scaling_shift - 8)?;
-        self.write::<2, u8>(grain_params.ar_coeff_lag)?;
-
-        let mut num_pos_luma =
-          (2 * grain_params.ar_coeff_lag * (grain_params.ar_coeff_lag + 1))
-            as usize;
-        let mut num_pos_chroma;
-        if !grain_params.scaling_points_y.is_empty() {
-          num_pos_chroma = num_pos_luma + 1;
-          for i in 0..num_pos_luma {
-            self.write::<8, u8>(
-              (grain_params.ar_coeffs_y[i] as i16 + 128) as u8,
-            )?;
-          }
-        } else {
-          num_pos_chroma = num_pos_luma;
-        }
-
-        if chroma_scaling_from_luma
-          || !grain_params.scaling_points_cb.is_empty()
-        {
-          for i in 0..num_pos_chroma {
-            self.write::<8, u8>(
-              (grain_params.ar_coeffs_cb[i] as i16 + 128) as u8,
-            )?;
-          }
-        }
-        if chroma_scaling_from_luma
-          || !grain_params.scaling_points_cr.is_empty()
-        {
-          for i in 0..num_pos_chroma {
-            self.write::<8, u8>(
-              (grain_params.ar_coeffs_cr[i] as i16 + 128) as u8,
-            )?;
-          }
-        }
-
-        self.write::<2, u8>(grain_params.ar_coeff_shift - 6)?;
-        self.write::<2, u8>(grain_params.grain_scale_shift)?;
-        if !grain_params.scaling_points_cb.is_empty() {
-          self.write::<8, u8>(grain_params.cb_mult)?;
-          self.write::<8, u8>(grain_params.cb_luma_mult)?;
-          self.write::<9, u16>(grain_params.cb_offset)?;
-        }
-        if !grain_params.scaling_points_cr.is_empty() {
-          self.write::<8, u8>(grain_params.cr_mult)?;
-          self.write::<8, u8>(grain_params.cr_luma_mult)?;
-          self.write::<9, u16>(grain_params.cr_offset)?;
-        }
-        self.write_bit(grain_params.overlap_flag)?;
-        self.write_bit(fi.sequence.pixel_range == PixelRange::Limited)?;
-      } else {
-        // No film grain for this frame
-        self.write_bit(false)?;
-      }
-    }
+    // avif-converter: no film grain (film_grain_params_present is 0).
 
     if fi.large_scale_tile {
       unimplemented!();

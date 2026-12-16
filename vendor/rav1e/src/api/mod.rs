@@ -8,9 +8,6 @@
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 #![deny(missing_docs)]
 
-/// Channel-based encoder
-#[cfg(all(feature = "channel-api", feature = "unstable"))]
-pub mod channel;
 /// Color model information
 pub mod color;
 /// Encoder Configuration
@@ -19,16 +16,10 @@ pub mod config;
 pub mod context;
 /// Internal implementation
 pub(crate) mod internal;
-/// Lookahead-specific methods
-pub(crate) mod lookahead;
 
 mod util;
 
-#[cfg(test)]
-mod test;
 
-#[cfg(all(feature = "channel-api", feature = "unstable"))]
-pub use channel::*;
 pub use color::*;
 pub use config::*;
 pub use context::*;

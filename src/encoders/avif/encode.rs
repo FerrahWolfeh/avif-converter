@@ -794,8 +794,6 @@ impl SpeedTweaks {
         let mut speed_settings = SpeedSettings::from_preset(self.speed_preset);
 
         speed_settings.multiref = false;
-        speed_settings.rdo_lookahead_frames = 1;
-        speed_settings.scene_detection_mode = SceneDetectionSpeed::None;
         speed_settings.motion.include_near_mvs = false;
 
         if let Some(v) = self.fast_deblock {
@@ -894,31 +892,16 @@ fn rav1e_config(p: &Av1EncodeConfig) -> Config {
     let cfg = Config::new().with_encoder_config(EncoderConfig {
         width: p.width,
         height: p.height,
-        time_base: Rational::new(1, 1),
-        sample_aspect_ratio: Rational::new(1, 1),
         bit_depth: p.bit_depth,
         chroma_sampling: p.chroma_sampling,
         chroma_sample_position: ChromaSamplePosition::Unknown,
         pixel_range: PixelRange::Full,
         color_description: p.color_description,
-        mastering_display: None,
-        content_light: None,
-        enable_timing_info: false,
-        still_picture: true,
-        error_resilient: false,
-        switch_frame_interval: 0,
-        min_key_frame_interval: 0,
-        max_key_frame_interval: 0,
-        reservoir_frame_delay: None,
-        low_latency: false,
         quantizer: p.quantizer,
-        min_quantizer: p.quantizer as _,
-        bitrate: 0,
         tune: Tune::Psychovisual,
         tile_cols,
         tile_rows,
         tiles: 0,
-        film_grain_params: None,
         level_idx: Some(level_idx),
         speed_settings,
         progress: p.progress.clone(),
@@ -1032,27 +1015,10 @@ fn encode_to_av1<P: Pixel>(
             .stage
             .store(FrameProgress::PREPARING, Ordering::Relaxed);
     }
-    let mut ctx: Context<P> = rav1e_config(p).new_context()?;
+    let ctx: Context<P> = rav1e_config(p).new_context()?;
     let mut frame = ctx.new_frame();
-
     init(&mut frame)?;
-    ctx.send_frame(frame)?;
-    ctx.flush();
-
-    let mut out = Vec::new();
-    loop {
-        match ctx.receive_packet() {
-            Ok(mut packet) => match packet.frame_type {
-                FrameType::KEY => {
-                    out.append(&mut packet.data);
-                }
-                _ => continue,
-            },
-            Err(EncoderStatus::Encoded) | Err(EncoderStatus::LimitReached) => break,
-            Err(err) => Err(err)?,
-        }
-    }
-    Ok(out)
+    Ok(ctx.encode(frame))
 }
 
 #[cfg(test)]

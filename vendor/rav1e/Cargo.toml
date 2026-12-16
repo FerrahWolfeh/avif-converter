@@ -32,13 +32,10 @@ wasm = []
 aligned-vec = "0.6.0"
 arg_enum_proc_macro = "0.3.4"
 arrayvec = "0.7"
-av-scenechange = { version = "0.14.1", default-features = false }
-av1-grain = "0.2.3"
 bitstream-io = "4.1.0"
 cfg-if = "1.0"
 itertools = "0.14"
 libc = "0.2"
-log = "0.4"
 new_debug_unreachable = "1.0.4"
 num-derive = "0.4"
 num-traits = "0.2"

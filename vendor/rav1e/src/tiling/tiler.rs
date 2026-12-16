@@ -369,7 +369,7 @@ pub mod test {
     let mut sequence = Sequence::new(&config);
     // These tests are all assuming SB-sized LRUs, so set that.
     sequence.enable_large_lru = false;
-    let frame_rate = config.frame_rate();
+    let frame_rate = 1.0;
     let fi = FrameInvariants::new(config, Arc::new(sequence));
     let fs = FrameState::new(&fi);
     let fb = FrameBlocks::new(fi.w_in_b, fi.h_in_b);

@@ -26,14 +26,6 @@ pub struct SpeedSettings {
   /// Enables fast deblocking filter.
   pub fast_deblock: bool,
 
-  /// The number of lookahead frames to be used for temporal RDO.
-  ///
-  /// Higher is slower.
-  pub rdo_lookahead_frames: usize,
-
-  /// Which scene detection mode to use. Standard is slower, but best.
-  pub scene_detection_mode: SceneDetectionSpeed,
-
   /// Enables CDEF.
   pub cdef: bool,
 
@@ -72,8 +64,6 @@ impl Default for SpeedSettings {
     SpeedSettings {
       multiref: true,
       fast_deblock: false,
-      rdo_lookahead_frames: 40,
-      scene_detection_mode: SceneDetectionSpeed::Standard,
       cdef: true,
       lrf: true,
       lru_on_skip: true,
@@ -129,8 +119,6 @@ impl SpeedSettings {
     }
 
     if speed >= 3 {
-      settings.rdo_lookahead_frames = 30;
-
       settings.partition.partition_range =
         PartitionRange::new(BlockSize::BLOCK_8X8, BlockSize::BLOCK_64X64);
     }
@@ -145,8 +133,6 @@ impl SpeedSettings {
     }
 
     if speed >= 6 {
-      settings.rdo_lookahead_frames = 20;
-
       settings.transform.rdo_tx_decision = false;
       settings.transform.reduced_tx_set = true;
 
@@ -165,7 +151,6 @@ impl SpeedSettings {
     }
 
     if speed >= 8 {
-      settings.rdo_lookahead_frames = 10;
       settings.lrf = false;
     }
 
@@ -181,8 +166,6 @@ impl SpeedSettings {
     }
 
     if speed >= 10 {
-      settings.scene_detection_mode = SceneDetectionSpeed::Fast;
-
       settings.partition.partition_range =
         PartitionRange::new(BlockSize::BLOCK_32X32, BlockSize::BLOCK_32X32);
 
@@ -302,40 +285,6 @@ impl PartitionRange {
 impl Default for PartitionRange {
   fn default() -> Self {
     PartitionRange::new(BlockSize::BLOCK_4X4, BlockSize::BLOCK_64X64)
-  }
-}
-
-/// Prediction modes to search.
-#[derive(
-  Clone,
-  Copy,
-  Debug,
-  PartialOrd,
-  PartialEq,
-  Eq,
-  FromPrimitive,
-)]
-pub enum SceneDetectionSpeed {
-  /// Fastest scene detection using pixel-wise comparison
-  Fast,
-  /// Scene detection using motion vectors and cost estimates
-  Standard,
-  /// Completely disable scene detection and only place keyframes
-  /// at fixed intervals.
-  None,
-}
-
-impl fmt::Display for SceneDetectionSpeed {
-  fn fmt(&self, f: &mut fmt::Formatter) -> Result<(), fmt::Error> {
-    write!(
-      f,
-      "{}",
-      match self {
-        SceneDetectionSpeed::Fast => "Fast",
-        SceneDetectionSpeed::Standard => "Standard",
-        SceneDetectionSpeed::None => "None",
-      }
-    )
   }
 }
 
