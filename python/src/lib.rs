@@ -2,9 +2,11 @@
 //! the ComfyUI node that uploads images to Immich.
 
 use std::str::FromStr;
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
 use avif_converter::comfy;
-use avif_converter::encoders::avif::encode::{Encoder, GridMode};
+use avif_converter::encoders::avif::encode::{EncodeProgress, Encoder, GridMode, Stage};
 use imgref::Img;
 use numpy::{PyArrayDyn, PyArrayMethods, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -38,10 +40,15 @@ enum Pixels {
 /// XMP tags for Immich. `node_id` is the saving node's UNIQUE_ID, to find
 /// the sampler behind the image; `created` is when it was made, in ISO
 /// 8601 with the UTC offset (`datetime.now().astimezone().isoformat()`).
+///
+/// `progress` is called as `progress(done, total)` while encoding, from the
+/// calling thread, every 100 ms at most and only when `done` grows; the last
+/// call has `done == total`. An exception it raises (ComfyUI's interrupt) is
+/// raised by `encode` once the encode ends.
 #[pyfunction]
 #[pyo3(signature = (
     image, *, quality=80.0, speed=6, bit_depth=10, grid="auto", threads=0, exif=None,
-    prompt=None, workflow=None, node_id=None, created=None,
+    prompt=None, workflow=None, node_id=None, created=None, progress=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn encode<'py>(
@@ -57,6 +64,7 @@ fn encode<'py>(
     workflow: Option<&Bound<'py, PyAny>>,
     node_id: Option<&Bound<'py, PyAny>>,
     created: Option<&str>,
+    progress: Option<Py<PyAny>>,
 ) -> PyResult<Bound<'py, PyBytes>> {
     if !(1.0..=100.0).contains(&quality) {
         return Err(PyValueError::new_err("quality must be 1 to 100"));
@@ -114,15 +122,101 @@ fn encode<'py>(
         encoder = encoder.with_exif_data(exif_item(exif)?);
     }
 
+    let tracker = progress
+        .as_ref()
+        .map(|_| Arc::new(EncodeProgress::default()));
+    if let Some(t) = &tracker {
+        encoder = encoder.with_progress(t.clone());
+    }
+
     let (pixels, width, height) = read_pixels(image)?;
-    let encoded = py
-        .detach(move || match &pixels {
-            Pixels::Rgb8(p) => encoder.encode_rgb(Img::new(&p[..], width, height)),
-            Pixels::Rgba8(p) => encoder.encode_rgba(Img::new(&p[..], width, height)),
-            Pixels::Rgb16(p) => encoder.encode_rgb16(Img::new(&p[..], width, height)),
-        })
-        .map_err(|e| PyRuntimeError::new_err(format!("{e:#}")))?;
+    let run = move || match &pixels {
+        Pixels::Rgb8(p) => encoder.encode_rgb(Img::new(&p[..], width, height)),
+        Pixels::Rgba8(p) => encoder.encode_rgba(Img::new(&p[..], width, height)),
+        Pixels::Rgb16(p) => encoder.encode_rgb16(Img::new(&p[..], width, height)),
+    };
+    let (encoded, callback_error) = py.detach(move || match (progress, tracker) {
+        (Some(callback), Some(tracker)) => report_progress(run, &callback, &tracker),
+        _ => (run(), None),
+    });
+    let encoded = encoded.map_err(|e| PyRuntimeError::new_err(format!("{e:#}")))?;
+    if let Some(e) = callback_error {
+        return Err(e);
+    }
     Ok(PyBytes::new(py, &encoded.avif_file))
+}
+
+/// Steps `progress` callbacks count in.
+const PROGRESS_STEPS: usize = 1000;
+
+/// Runs `encode` on another thread, calling `callback(done, total)` here
+/// as it goes. After the callback raises, it isn't called again; the
+/// error is returned with the result.
+fn report_progress<T: Send>(
+    encode: impl FnOnce() -> T + Send,
+    callback: &Py<PyAny>,
+    tracker: &EncodeProgress,
+) -> (T, Option<PyErr>) {
+    let mut error = None;
+    let mut shown = 0;
+    let mut call = |done: usize| {
+        if error.is_none() && done > shown {
+            shown = done;
+            let result = Python::attach(|py| callback.call1(py, (done, PROGRESS_STEPS)).map(drop));
+            error = result.err();
+        }
+    };
+    let mut superblocks = (0, 0);
+    let result = std::thread::scope(|s| {
+        let (finished, wait) = mpsc::channel();
+        s.spawn(move || {
+            let _ = finished.send(encode());
+        });
+        loop {
+            match wait.recv_timeout(Duration::from_millis(100)) {
+                Ok(result) => break result,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    call(steps_done(tracker.stage(), &mut superblocks))
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    unreachable!("the encode thread panicked")
+                }
+            }
+        }
+    });
+    call(PROGRESS_STEPS);
+    (result, error)
+}
+
+/// How far an encode is, out of [`PROGRESS_STEPS`]: superblocks are most
+/// of the work; the stages after them make up the last few percent. With a
+/// grid those stages come after every tile, so they count only once every
+/// superblock is done; `superblocks` keeps the last count seen.
+fn steps_done(stage: Stage, superblocks: &mut (usize, usize)) -> usize {
+    let percent = |p: usize| PROGRESS_STEPS * p / 100;
+    let encoded = |(done, total): (usize, usize)| {
+        (done.min(total) * percent(95))
+            .checked_div(total)
+            .unwrap_or(0)
+    };
+    let finishing = |p: usize, sb: (usize, usize)| {
+        if sb.1 > 0 && sb.0 >= sb.1 {
+            percent(p)
+        } else {
+            encoded(sb)
+        }
+    };
+    match stage {
+        Stage::Loading | Stage::Preparing => encoded(*superblocks),
+        Stage::Superblocks { done, total } => {
+            *superblocks = (done, total);
+            encoded(*superblocks)
+        }
+        Stage::Deblocking => finishing(96, *superblocks),
+        Stage::Cdef => finishing(97, *superblocks),
+        Stage::Restoration => finishing(98, *superblocks),
+        Stage::Packaging | Stage::Scoring | Stage::Saving => finishing(99, *superblocks),
+    }
 }
 
 /// Copies a (height, width, 3 or 4) array, of any memory layout, into
