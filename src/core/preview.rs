@@ -2,38 +2,28 @@
 //! hook: a small RGB one for the TUI, and, once a window asks for it, the
 //! full-size RGBA one.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use avif_converter::encoders::avif::encode::{Channel, Preview, PreviewPlane, Stage};
+use avif_converter::encoders::avif::thumbnail::{ycbcr_to_rgb, Thumbnail, BACKGROUND};
 
-/// The longest side of the picture; bigger images are sampled every few
-/// pixels. Enough for a terminal pane, small enough to copy each frame.
+/// The longest side of the small picture; bigger images are sampled every
+/// few pixels. Enough for a terminal pane, small enough to copy each frame.
 const MAX_SIDE: usize = 1024;
 
-/// Shown where nothing has been coded yet.
-const BACKGROUND: [u8; 3] = [24, 24, 24];
-
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct LivePreview {
-    canvas: Mutex<Option<Canvas>>,
+    small: Thumbnail,
     full: Mutex<Full>,
-    /// Bumped on every change, so readers know when to redraw.
-    generation: AtomicU64,
 }
 
-/// The picture, one pixel for every `step`-th image pixel each way.
-#[derive(Debug)]
-struct Canvas {
-    step: usize,
-    width: usize,
-    height: usize,
-    /// The image's size.
-    #[cfg_attr(not(feature = "viewer"), allow(dead_code))]
-    image: (usize, usize),
-    /// Largest sample value at the encoder's bit depth.
-    max: f32,
-    rgb: Vec<u8>,
+impl Default for LivePreview {
+    fn default() -> Self {
+        Self {
+            small: Thumbnail::new(MAX_SIDE),
+            full: Mutex::default(),
+        }
+    }
 }
 
 /// The full-size picture, kept only once someone asked for it.
@@ -92,15 +82,14 @@ impl FullImage {
 impl LivePreview {
     /// Changes so far; compare to tell whether [`Self::snapshot`] moved on.
     pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Relaxed)
+        self.small.generation()
     }
 
     /// A copy of the picture: width, height and RGB bytes. `None` before
     /// the encoder started.
     pub fn snapshot(&self) -> Option<(u32, u32, Vec<u8>)> {
-        let canvas = self.canvas.lock().unwrap();
-        let c = canvas.as_ref()?;
-        Some((c.width as u32, c.height as u32, c.rgb.clone()))
+        let s = self.small.snapshot()?;
+        Some((s.width as u32, s.height as u32, s.rgb))
     }
 
     /// Starts keeping the full-size picture, and returns it as it is: width,
@@ -112,8 +101,7 @@ impl LivePreview {
         let mut full = self.full.lock().unwrap();
         full.wanted = true;
         if full.image.is_none() {
-            let canvas = self.canvas.lock().unwrap();
-            let c = canvas.as_ref()?;
+            let c = self.small.snapshot()?;
             let (width, height) = c.image;
             let mut image = FullImage::new(width, height, c.max);
             for (y, row) in image.rgba.chunks_exact_mut(width * 4).enumerate() {
@@ -153,29 +141,14 @@ impl LivePreview {
     }
 
     /// Paints colour `planes` (Y, Cb, Cr) whose top-left luma sample is at
-    /// (`x`, `y`) in the image.
+    /// (`x`, `y`) in the image into the full-size picture.
     fn paint(&self, x: usize, y: usize, planes: &[PreviewPlane<'_>]) {
         let [luma, cb, cr] = planes else { return };
         let to_rgb = |lx: usize, ly: usize, max: f32| {
             let sample = |p: &PreviewPlane<'_>| f32::from(p.get(lx >> p.xdec, ly >> p.ydec)) / max;
             ycbcr_to_rgb(sample(luma), sample(cb), sample(cr))
         };
-        {
-            let mut canvas = self.canvas.lock().unwrap();
-            let Some(c) = canvas.as_mut() else { return };
-            // Canvas pixels whose image pixel falls inside the block.
-            let cols = x.div_ceil(c.step)..(x + luma.width).div_ceil(c.step).min(c.width);
-            let rows = y.div_ceil(c.step)..(y + luma.height).div_ceil(c.step).min(c.height);
-            for row in rows {
-                for col in cols.clone() {
-                    let i = (row * c.width + col) * 3;
-                    let rgb = to_rgb(col * c.step - x, row * c.step - y, c.max);
-                    c.rgb[i..i + 3].copy_from_slice(&rgb);
-                }
-            }
-        }
         self.paint_full(x, y, luma.width, luma.height, 0, to_rgb);
-        self.generation.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Paints alpha into the full-size picture (the small one has none).
@@ -254,41 +227,25 @@ impl LivePreview {
     }
 }
 
-/// Undoes the encoder's full-range BT.601 YCbCr; all values in 0..=1.
-fn ycbcr_to_rgb(y: f32, cb: f32, cr: f32) -> [u8; 3] {
-    const KR: f32 = 0.299;
-    const KB: f32 = 0.114;
-    let (cb, cr) = (cb - 0.5, cr - 0.5);
-    let r = y + 2. * (1. - KR) * cr;
-    let b = y + 2. * (1. - KB) * cb;
-    let g = (y - KR * r - KB * b) / (1. - KR - KB);
-    [r, g, b].map(|v| (v.clamp(0., 1.) * 255.).round() as u8)
-}
-
 impl Preview for LivePreview {
     fn start(&self, width: usize, height: usize, bit_depth: u8) {
         let max = ((1u32 << bit_depth) - 1) as f32;
-        let step = width.max(height).div_ceil(MAX_SIDE).max(1);
-        let (small_width, small_height) = (width.div_ceil(step), height.div_ceil(step));
-        *self.canvas.lock().unwrap() = Some(Canvas {
-            step,
-            width: small_width,
-            height: small_height,
-            image: (width, height),
-            max,
-            rgb: BACKGROUND.repeat(small_width * small_height),
-        });
         let mut full = self.full.lock().unwrap();
         if full.wanted {
             full.image = Some(FullImage::new(width, height, max));
         }
         drop(full);
-        self.generation.fetch_add(1, Ordering::Relaxed);
+        // After the full picture, so a reader seeing the new generation finds both.
+        self.small.start(width, height, bit_depth);
     }
 
     fn superblock(&self, channel: Channel, x: usize, y: usize, planes: &[PreviewPlane<'_>]) {
         match channel {
-            Channel::Color => self.paint(x, y, planes),
+            Channel::Color => {
+                self.paint(x, y, planes);
+                // After the full picture, as in `start`.
+                self.small.superblock(channel, x, y, planes);
+            }
             Channel::Alpha => self.paint_alpha(x, y, planes),
         }
     }

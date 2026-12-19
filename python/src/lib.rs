@@ -3,12 +3,13 @@
 
 use std::str::FromStr;
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use avif_converter::comfy;
 use avif_converter::encoders::avif::encode::{EncodeProgress, Encoder, GridMode, Stage};
+use avif_converter::encoders::avif::thumbnail::Thumbnail;
 use imgref::Img;
-use numpy::{PyArrayDyn, PyArrayMethods, PyUntypedArrayMethods};
+use numpy::{PyArray1, PyArrayDyn, PyArrayMethods, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -45,10 +46,16 @@ enum Pixels {
 /// calling thread, every 100 ms at most and only when `done` grows; the last
 /// call has `done == total`. An exception it raises (ComfyUI's interrupt) is
 /// raised by `encode` once the encode ends.
+///
+/// With `preview_size` > 0, `progress` gets a third argument: the image as
+/// coded so far, a uint8 RGB array no bigger than `preview_size` on its
+/// longest side, or `None` when it hasn't changed. A new one comes every
+/// 250 ms at most, and with the last call.
 #[pyfunction]
 #[pyo3(signature = (
     image, *, quality=80.0, speed=6, bit_depth=10, grid="auto", threads=0, exif=None,
     prompt=None, workflow=None, node_id=None, created=None, progress=None,
+    preview_size=0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn encode<'py>(
@@ -65,6 +72,7 @@ fn encode<'py>(
     node_id: Option<&Bound<'py, PyAny>>,
     created: Option<&str>,
     progress: Option<Py<PyAny>>,
+    preview_size: usize,
 ) -> PyResult<Bound<'py, PyBytes>> {
     if !(1.0..=100.0).contains(&quality) {
         return Err(PyValueError::new_err("quality must be 1 to 100"));
@@ -128,6 +136,11 @@ fn encode<'py>(
     if let Some(t) = &tracker {
         encoder = encoder.with_progress(t.clone());
     }
+    let thumbnail =
+        (progress.is_some() && preview_size > 0).then(|| Arc::new(Thumbnail::new(preview_size)));
+    if let Some(t) = &thumbnail {
+        encoder = encoder.with_preview(t.clone());
+    }
 
     let (pixels, width, height) = read_pixels(image)?;
     let run = move || match &pixels {
@@ -136,7 +149,9 @@ fn encode<'py>(
         Pixels::Rgb16(p) => encoder.encode_rgb16(Img::new(&p[..], width, height)),
     };
     let (encoded, callback_error) = py.detach(move || match (progress, tracker) {
-        (Some(callback), Some(tracker)) => report_progress(run, &callback, &tracker),
+        (Some(callback), Some(tracker)) => {
+            report_progress(run, &callback, &tracker, thumbnail.as_deref())
+        }
         _ => (run(), None),
     });
     let encoded = encoded.map_err(|e| PyRuntimeError::new_err(format!("{e:#}")))?;
@@ -150,21 +165,50 @@ fn encode<'py>(
 const PROGRESS_STEPS: usize = 1000;
 
 /// Runs `encode` on another thread, calling `callback(done, total)` here
-/// as it goes. After the callback raises, it isn't called again; the
+/// as it goes, with the picture as a third argument when there's a
+/// `thumbnail`. After the callback raises, it isn't called again; the
 /// error is returned with the result.
 fn report_progress<T: Send>(
     encode: impl FnOnce() -> T + Send,
     callback: &Py<PyAny>,
     tracker: &EncodeProgress,
+    thumbnail: Option<&Thumbnail>,
 ) -> (T, Option<PyErr>) {
+    const PREVIEW_EVERY: Duration = Duration::from_millis(250);
     let mut error = None;
     let mut shown = 0;
-    let mut call = |done: usize| {
-        if error.is_none() && done > shown {
-            shown = done;
-            let result = Python::attach(|py| callback.call1(py, (done, PROGRESS_STEPS)).map(drop));
-            error = result.err();
+    let mut shown_picture = (0, Instant::now() - PREVIEW_EVERY);
+    let mut call = |done: usize, last: bool| {
+        if error.is_some() {
+            return;
         }
+        let picture = thumbnail.filter(|t| {
+            let changed = t.generation() != shown_picture.0;
+            changed && (last || shown_picture.1.elapsed() >= PREVIEW_EVERY)
+        });
+        if done <= shown && picture.is_none() {
+            return;
+        }
+        shown = shown.max(done);
+        let snapshot = picture.and_then(|t| {
+            shown_picture = (t.generation(), Instant::now());
+            t.snapshot()
+        });
+        let result = Python::attach(|py| {
+            if thumbnail.is_none() {
+                return callback.call1(py, (shown, PROGRESS_STEPS)).map(drop);
+            }
+            let preview = match snapshot {
+                Some(s) => PyArray1::from_vec(py, s.rgb)
+                    .reshape([s.height, s.width, 3])?
+                    .into_any(),
+                None => py.None().into_bound(py),
+            };
+            callback
+                .call1(py, (shown, PROGRESS_STEPS, preview))
+                .map(drop)
+        });
+        error = result.err();
     };
     let mut superblocks = (0, 0);
     let result = std::thread::scope(|s| {
@@ -176,7 +220,7 @@ fn report_progress<T: Send>(
             match wait.recv_timeout(Duration::from_millis(100)) {
                 Ok(result) => break result,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    call(steps_done(tracker.stage(), &mut superblocks))
+                    call(steps_done(tracker.stage(), &mut superblocks), false)
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     unreachable!("the encode thread panicked")
@@ -184,7 +228,7 @@ fn report_progress<T: Send>(
             }
         }
     });
-    call(PROGRESS_STEPS);
+    call(PROGRESS_STEPS, true);
     (result, error)
 }
 
