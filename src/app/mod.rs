@@ -444,6 +444,11 @@ impl App {
 
     pub fn stop_pipeline(&mut self) {
         self.cancel.store(true, Ordering::SeqCst);
+        for row in &self.rows {
+            if let RowState::Encoding { progress, .. } = &row.state {
+                progress.cancel();
+            }
+        }
         self.job_status = JobStatus::Stopping;
     }
 
@@ -512,6 +517,7 @@ impl App {
                     self.error_count += 1;
                     (path, RowState::Error(error))
                 }
+                ConvEvent::Cancelled { path } => (path, RowState::Queued),
                 ConvEvent::Finished { elapsed, cancelled } => {
                     self.run_elapsed = Some(elapsed);
                     self.run_cancelled = cancelled;

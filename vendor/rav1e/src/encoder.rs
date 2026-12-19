@@ -1940,6 +1940,14 @@ fn report_stage<T: Pixel>(fi: &FrameInvariants<T>, stage: u8) {
   }
 }
 
+/// avif-converter: true when the caller asked to stop encoding early.
+fn is_cancelled<T: Pixel>(fi: &FrameInvariants<T>) -> bool {
+  fi.config
+    .progress
+    .as_ref()
+    .is_some_and(|p| p.cancelled.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// avif-converter: live preview. `samples` as the caller-facing enum.
 fn preview_samples<T: Pixel>(samples: &[T]) -> PreviewSamples<'_> {
   let (ptr, len) = (samples.as_ptr(), samples.len());
@@ -2057,6 +2065,8 @@ fn encode_tile_group<T: Pixel>(
     fs.enc_stats += &tile_stats;
   }
 
+  if is_cancelled(fi) { return Vec::new(); } // avif-converter
+
   /* Frame deblocking operates over a single large tile wrapping the
    * frame rather than the frame itself so that deblocking is
    * available inside RDO when needed */
@@ -2089,6 +2099,8 @@ fn encode_tile_group<T: Pixel>(
     );
     preview_frame(fi, &fs.rec, FrameProgress::DEBLOCK); // avif-converter
   }
+
+  if is_cancelled(fi) { return Vec::new(); } // avif-converter
 
   if fi.sequence.enable_restoration {
     // Until the loop filters are better pipelined, we'll need to keep
@@ -2130,6 +2142,8 @@ fn encode_tile_group<T: Pixel>(
       preview_frame(fi, &fs.rec, FrameProgress::CDEF); // avif-converter
     }
   }
+
+  if is_cancelled(fi) { return Vec::new(); } // avif-converter
 
   report_stage(fi, FrameProgress::WRITING); // avif-converter
   let (idx_max, max_len) = raw_tiles
@@ -2295,6 +2309,7 @@ fn encode_tile<'a, T: Pixel>(
     cw.bc.reset_left_contexts(planes);
 
     for sbx in 0..ts.sb_width {
+      if is_cancelled(fi) { return (Vec::new(), enc_stats); } // avif-converter
       cw.fc_log.clear();
 
       let tile_sbo = TileSuperBlockOffset(SuperBlockOffset { x: sbx, y: sby });
@@ -2396,6 +2411,8 @@ fn encode_tile<'a, T: Pixel>(
       }
     }
   }
+
+  if is_cancelled(fi) { return (Vec::new(), enc_stats); } // avif-converter
 
   if fi.sequence.enable_delayed_loopfilter_rdo {
     // Solve deblocking for just this tile

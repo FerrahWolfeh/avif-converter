@@ -44,8 +44,9 @@ enum Pixels {
 ///
 /// `progress` is called as `progress(done, total)` while encoding, from the
 /// calling thread, every 100 ms at most and only when `done` grows; the last
-/// call has `done == total`. An exception it raises (ComfyUI's interrupt) is
-/// raised by `encode` once the encode ends.
+/// call has `done == total`. An exception it raises (ComfyUI's interrupt)
+/// cancels the encode promptly at the next superblock or filter pass and is
+/// raised by `encode`.
 ///
 /// With `preview_size` > 0, `progress` gets a third argument: the image as
 /// coded so far, a uint8 RGB array no bigger than `preview_size` on its
@@ -177,7 +178,12 @@ fn report_progress<T: Send>(
     const PREVIEW_EVERY: Duration = Duration::from_millis(250);
     let mut error = None;
     let mut shown = 0;
-    let mut shown_picture = (0, Instant::now() - PREVIEW_EVERY);
+    let mut shown_picture = (
+        0,
+        Instant::now()
+            .checked_sub(PREVIEW_EVERY)
+            .unwrap_or_else(Instant::now),
+    );
     let mut call = |done: usize, last: bool| {
         if error.is_some() {
             return;
@@ -209,6 +215,9 @@ fn report_progress<T: Send>(
                 .map(drop)
         });
         error = result.err();
+        if error.is_some() {
+            tracker.cancel();
+        }
     };
     let mut superblocks = (0, 0);
     let result = std::thread::scope(|s| {
@@ -274,58 +283,113 @@ fn read_pixels(image: &Bound<'_, PyAny>) -> PyResult<(Pixels, usize, usize)> {
 
     if let Ok(a) = image.cast::<PyArrayDyn<u8>>() {
         let (h, w, c) = shape(a.shape())?;
-        let data: Vec<u8> = a.readonly().as_array().iter().copied().collect();
+        let ro = a.readonly();
         let pixels = if c == 4 {
-            Pixels::Rgba8(
-                data.as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|&[r, g, b, a]| RGBA::new(r, g, b, a))
-                    .collect(),
-            )
+            let mut out = Vec::with_capacity(h * w);
+            if let Ok(slice) = ro.as_slice() {
+                out.extend(
+                    slice
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&[r, g, b, a]| RGBA::new(r, g, b, a)),
+                );
+            } else {
+                let arr = ro.as_array();
+                let mut it = arr.iter().copied();
+                while let (Some(r), Some(g), Some(b), Some(a)) =
+                    (it.next(), it.next(), it.next(), it.next())
+                {
+                    out.push(RGBA::new(r, g, b, a));
+                }
+            }
+            Pixels::Rgba8(out)
         } else {
-            Pixels::Rgb8(
-                data.as_chunks::<3>()
-                    .0
-                    .iter()
-                    .map(|&[r, g, b]| RGB::new(r, g, b))
-                    .collect(),
-            )
+            let mut out = Vec::with_capacity(h * w);
+            if let Ok(slice) = ro.as_slice() {
+                out.extend(
+                    slice
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
+                        .map(|&[r, g, b]| RGB::new(r, g, b)),
+                );
+            } else {
+                let arr = ro.as_array();
+                let mut it = arr.iter().copied();
+                while let (Some(r), Some(g), Some(b)) = (it.next(), it.next(), it.next()) {
+                    out.push(RGB::new(r, g, b));
+                }
+            }
+            Pixels::Rgb8(out)
         };
         return Ok((pixels, w, h));
     }
 
     // Everything else is taken as 16-bit RGB.
-    let data: Vec<u16> = if let Ok(a) = image.cast::<PyArrayDyn<u16>>() {
-        rgb_only(shape(a.shape())?)?;
-        a.readonly().as_array().iter().copied().collect()
+    fn collect_rgb16<T: Copy>(
+        slice: Result<&[T], impl Sized>,
+        iter: impl Iterator<Item = T>,
+        count: usize,
+        conv: impl Fn(T) -> u16,
+    ) -> Vec<RGB<u16>> {
+        let mut out = Vec::with_capacity(count);
+        if let Ok(slice) = slice {
+            out.extend(
+                slice
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .map(|&[r, g, b]| RGB::new(conv(r), conv(g), conv(b))),
+            );
+        } else {
+            let mut it = iter;
+            while let (Some(r), Some(g), Some(b)) = (it.next(), it.next(), it.next()) {
+                out.push(RGB::new(conv(r), conv(g), conv(b)));
+            }
+        }
+        out
+    }
+
+    let (pixels, w, h) = if let Ok(a) = image.cast::<PyArrayDyn<u16>>() {
+        let (h, w, c) = shape(a.shape())?;
+        rgb_only((h, w, c))?;
+        let ro = a.readonly();
+        (
+            collect_rgb16(ro.as_slice(), ro.as_array().iter().copied(), h * w, |v| v),
+            w,
+            h,
+        )
     } else if let Ok(a) = image.cast::<PyArrayDyn<f32>>() {
-        rgb_only(shape(a.shape())?)?;
-        a.readonly()
-            .as_array()
-            .iter()
-            .copied()
-            .map(float_to_u16)
-            .collect()
+        let (h, w, c) = shape(a.shape())?;
+        rgb_only((h, w, c))?;
+        let ro = a.readonly();
+        (
+            collect_rgb16(
+                ro.as_slice(),
+                ro.as_array().iter().copied(),
+                h * w,
+                float_to_u16,
+            ),
+            w,
+            h,
+        )
     } else if let Ok(a) = image.cast::<PyArrayDyn<f64>>() {
-        rgb_only(shape(a.shape())?)?;
-        a.readonly()
-            .as_array()
-            .iter()
-            .map(|&v| float_to_u16(v as f32))
-            .collect()
+        let (h, w, c) = shape(a.shape())?;
+        rgb_only((h, w, c))?;
+        let ro = a.readonly();
+        (
+            collect_rgb16(ro.as_slice(), ro.as_array().iter().copied(), h * w, |v| {
+                float_to_u16(v as f32)
+            }),
+            w,
+            h,
+        )
     } else {
         return Err(PyValueError::new_err(
             "image must be a numpy array of uint8, uint16, float32 or float64",
         ));
     };
-    let (h, w, _) = shape(image.getattr("shape")?.extract::<Vec<usize>>()?.as_slice())?;
-    let pixels = data
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|&[r, g, b]| RGB::new(r, g, b))
-        .collect();
     Ok((Pixels::Rgb16(pixels), w, h))
 }
 

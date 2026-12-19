@@ -85,6 +85,8 @@ pub struct FrameProgress {
   pub superblocks: std::sync::atomic::AtomicUsize,
   /// The frame-wide pass running now: one of the `FrameProgress::*` stages.
   pub stage: std::sync::atomic::AtomicU8,
+  /// avif-converter: set to true to abort the encode early.
+  pub cancelled: std::sync::atomic::AtomicBool,
 }
 
 impl FrameProgress {

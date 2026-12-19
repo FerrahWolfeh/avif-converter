@@ -77,10 +77,11 @@ impl Planes {
         for (i, tile) in coded.tiles.iter().enumerate() {
             let pic = decode_av1(tile)?;
             let (tw, th) = (pic.width() as usize, pic.height() as usize);
-            let channels = match pic.pixel_layout() {
-                PixelLayout::I400 => 1,
-                PixelLayout::I444 => 3,
-                l => return Err(eyre!("AVIF: chroma layout {l:?} not supported")),
+            let (channels, sub_x, sub_y) = match pic.pixel_layout() {
+                PixelLayout::I400 => (1, 0, 0),
+                PixelLayout::I420 => (3, 1, 1),
+                PixelLayout::I422 => (3, 1, 0),
+                PixelLayout::I444 => (3, 0, 0),
             };
             let out = out.get_or_insert_with(|| {
                 // A plain item may lack `ispe`; then the picture says its size.
@@ -113,19 +114,36 @@ impl Planes {
                 PlanarImageComponent::U,
                 PlanarImageComponent::V,
             ];
-            for (plane, component) in out.planes.iter_mut().zip(components) {
+            for (c, (plane, component)) in out.planes.iter_mut().zip(components).enumerate() {
                 let data = pic.plane(component);
                 let stride = pic.stride(component) as usize;
+                let (sx, sy) = if c == 0 { (0, 0) } else { (sub_x, sub_y) };
+                let cw = tw.div_ceil(1 << sx);
+                let ch = th.div_ceil(1 << sy);
                 for y in 0..h {
-                    let src = &data[y * stride..];
+                    let cy = (y >> sy).min(ch.saturating_sub(1));
+                    let src = &data[cy * stride..];
                     let dst = &mut plane[(y0 + y) * out.width + x0..][..w];
-                    if out.depth > 8 {
-                        for (d, s) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
-                            *d = u16::from_ne_bytes(*s);
+                    if sx == 0 {
+                        if out.depth > 8 {
+                            for (d, s) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
+                                *d = u16::from_ne_bytes(*s);
+                            }
+                        } else {
+                            for (d, &s) in dst.iter_mut().zip(src) {
+                                *d = s.into();
+                            }
+                        }
+                    } else if out.depth > 8 {
+                        let samples = src.as_chunks::<2>().0;
+                        for (x, d) in dst.iter_mut().enumerate() {
+                            let cx = (x >> sx).min(cw.saturating_sub(1));
+                            *d = u16::from_ne_bytes(samples[cx]);
                         }
                     } else {
-                        for (d, &s) in dst.iter_mut().zip(src) {
-                            *d = s.into();
+                        for (x, d) in dst.iter_mut().enumerate() {
+                            let cx = (x >> sx).min(cw.saturating_sub(1));
+                            *d = src[cx].into();
                         }
                     }
                 }

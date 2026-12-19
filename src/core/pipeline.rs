@@ -41,6 +41,10 @@ pub enum ConvEvent {
         path: PathBuf,
         error: String,
     },
+    /// The encode was cancelled early.
+    Cancelled {
+        path: PathBuf,
+    },
     /// All workers stopped. `cancelled` is true if the run was stopped early.
     Finished {
         elapsed: Duration,
@@ -144,14 +148,20 @@ pub fn run_pipeline(files: Vec<PathBuf>, opts: EncodeOpts, tx: Sender<ConvEvent>
                             preview: preview.clone(),
                         });
                         let event = catch_unwind(AssertUnwindSafe(|| {
-                            encode_one(path, opts, threads_per_file, progress, preview)
+                            encode_one(path, opts, threads_per_file, Arc::clone(&progress), preview)
                         }))
                         .unwrap_or_else(|panic| {
                             Err(eyre!("encoder panicked: {}", panic_msg(&panic)))
                         })
-                        .unwrap_or_else(|e| ConvEvent::Error {
-                            path: path.clone(),
-                            error: e.to_string(),
+                        .unwrap_or_else(|e| {
+                            if opts.cancel.load(Ordering::Relaxed) || progress.is_cancelled() {
+                                ConvEvent::Cancelled { path: path.clone() }
+                            } else {
+                                ConvEvent::Error {
+                                    path: path.clone(),
+                                    error: e.to_string(),
+                                }
+                            }
                         });
                         let _ = tx.send(event);
                     }

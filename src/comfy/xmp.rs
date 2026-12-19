@@ -4,6 +4,8 @@
 //! - `lr:hierarchicalSubject` (levels joined by `|`): Lightroom and others.
 //! - `dc:subject`: the last levels, as plain keywords.
 
+use std::collections::HashSet;
+
 use super::Generation;
 
 pub(super) fn packet(g: &Generation, tags: &[[String; 3]]) -> String {
@@ -22,8 +24,12 @@ pub(super) fn packet(g: &Generation, tags: &[[String; 3]]) -> String {
                 .collect();
             format!("<rdf:{kind}>{items}</rdf:{kind}>")
         };
-        let mut leaves: Vec<String> = tags.iter().map(|t| t[2].clone()).collect();
-        leaves.dedup();
+        let mut seen = HashSet::new();
+        let leaves: Vec<String> = tags
+            .iter()
+            .map(|t| t[2].clone())
+            .filter(|l| seen.insert(l.clone()))
+            .collect();
         body.push_str(&format!(
             "   <dc:subject>{}</dc:subject>\n",
             list("Bag", leaves)

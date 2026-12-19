@@ -195,6 +195,15 @@ impl EncodeProgress {
         self.step.store(Self::SAVING, Ordering::Relaxed);
     }
 
+    /// Asks the encoder to stop early at the next superblock or filter pass.
+    pub fn cancel(&self) {
+        self.frame.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.frame.cancelled.load(Ordering::Relaxed)
+    }
+
     #[cfg(test)]
     fn superblocks(&self) -> (usize, usize) {
         let get = |a: &AtomicUsize| a.load(Ordering::Relaxed);
@@ -306,7 +315,7 @@ pub struct Encoder {
     alpha_quantizer: u8,
     /// rav1e preset 1 (slow) 10 (fast but crappy)
     speed: u8,
-    /// How many threads should be used (0 = match core count), None - use global rayon thread pool
+    /// How many threads should be used (0 = match core count).
     threads: usize,
     /// Bit-depth of image pixels
     bit_depth: u8,
@@ -375,8 +384,7 @@ impl Encoder {
         self
     }
 
-    /// Configures `rayon` thread pool size.
-    /// The default `None` is to use all threads in the default `rayon` thread pool.
+    /// Configures the number of encoder threads (0 = match core count).
     #[inline(always)]
     #[track_caller]
     #[must_use]
@@ -395,7 +403,7 @@ impl Encoder {
         self
     }
 
-    /// Pixel bit depth. Panics if using an invalid number
+    /// Reports encoding progress into `progress`.
     #[inline(always)]
     #[track_caller]
     #[must_use]
@@ -417,8 +425,8 @@ impl Encoder {
         self
     }
 
+    #[must_use]
     pub fn with_exif_data(mut self, exif: Vec<u8>) -> Self {
-        assert!(!exif.is_empty());
         self.exif = exif;
         self
     }
@@ -721,7 +729,7 @@ fn quality_to_quantizer(quality: f32) -> u8 {
 
 fn bitshift_16_bit(x: u8, mag: u8) -> u16 {
     let lhs = if mag == 10 { 2 } else { 4 };
-    let rhs = if mag == 10 { 6 } else { 12 };
+    let rhs = if mag == 10 { 6 } else { 4 };
 
     ((x as u16) << lhs) | ((x as u16) >> rhs)
 }
@@ -750,8 +758,8 @@ struct SpeedTweaks {
 
 impl SpeedTweaks {
     pub fn from_my_preset(speed: u8, quantizer: u8) -> Self {
-        let low_quality = quantizer < quality_to_quantizer(55.);
-        let high_quality = quantizer > quality_to_quantizer(80.);
+        let low_quality = quantizer > quality_to_quantizer(55.);
+        let high_quality = quantizer < quality_to_quantizer(80.);
         let max_block_size = if high_quality { 16 } else { 64 };
 
         Self {
@@ -782,8 +790,8 @@ impl SpeedTweaks {
             fast_deblock: Some(speed >= 7 && !high_quality), // mixed bag?
 
             // 8px blocks disabled at 8
-            lrf: Some(low_quality && speed <= 8), // hardly any help for hi-q images. recovers some q at low quality
-            cdef: Some(low_quality && speed <= 9), // hardly any help for hi-q images. recovers some q at low quality
+            lrf: Some(speed <= 8), // loop restoration helps size and quality even at high quality
+            cdef: Some(speed <= 9), // CDEF helps size and quality even at high quality
 
             inter_tx_split: Some(speed >= 9), // mixed bag even when it works, and it backfires if not used together with reduced_tx_set
             tx_domain_rate: Some(speed >= 10), // 20% faster, but also 10% larger files!
@@ -881,7 +889,7 @@ struct Av1EncodeConfig {
     pub bit_depth: usize,
     pub quantizer: usize,
     pub speed: SpeedTweaks,
-    /// 0 means num_cpus
+    /// Number of threads for rav1e.
     pub threads: usize,
     /// From [`av1_level`]: `(seq_level_idx, max tiles, max tile columns)`.
     pub level: (u8, usize, usize),
@@ -1020,21 +1028,57 @@ fn encode_to_av1<P: Pixel>(
     p: &Av1EncodeConfig,
     init: impl FnOnce(&mut Frame<P>) -> Result<()>,
 ) -> Result<Vec<u8>> {
+    let cancelled = || {
+        p.progress
+            .as_ref()
+            .is_some_and(|pr| pr.cancelled.load(Ordering::Relaxed))
+    };
     if let Some(progress) = &p.progress {
         // The alpha encode follows the colour one; don't show its last pass.
         progress
             .stage
             .store(FrameProgress::PREPARING, Ordering::Relaxed);
     }
+    if cancelled() {
+        return Err(color_eyre::eyre::eyre!("encode cancelled"));
+    }
     let ctx: Context<P> = rav1e_config(p).new_context()?;
     let mut frame = ctx.new_frame();
     init(&mut frame)?;
-    Ok(ctx.encode(frame))
+    let data = ctx.encode(frame);
+    if cancelled() {
+        return Err(color_eyre::eyre::eyre!("encode cancelled"));
+    }
+    Ok(data)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_encode_stops_early() {
+        let (w, h) = (128usize, 128usize);
+        let rgb = vec![RGB::new(10u8, 20, 30); w * h];
+        let progress = Arc::new(EncodeProgress::default());
+        progress.cancel();
+        let err = Encoder::new()
+            .with_speed(10)
+            .with_progress(progress)
+            .encode_rgb(Img::new(&rgb[..], w, h))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("cancelled"), "{err}");
+    }
+
+    #[test]
+    fn bitshift_scales_alpha_to_full_range() {
+        assert_eq!(bitshift_16_bit(0, 10), 0);
+        assert_eq!(bitshift_16_bit(255, 10), 1023);
+        assert_eq!(bitshift_16_bit(0, 12), 0);
+        assert_eq!(bitshift_16_bit(255, 12), 4095);
+    }
 
     #[test]
     fn grid_layouts() {

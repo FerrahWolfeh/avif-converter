@@ -303,7 +303,7 @@ impl Compare {
                 _ if self.live.is_some() => {}
                 Score::None => {
                     if ui.button("SSIMULACRA 2").clicked() {
-                        self.start_score();
+                        self.start_score(ui.ctx());
                     }
                 }
                 Score::Running(_) => {
@@ -530,10 +530,11 @@ impl Compare {
 
     /// Scores at full precision on another thread: both files again, as the
     /// pipeline scores them.
-    fn start_score(&mut self) {
+    fn start_score(&mut self, ctx: &egui::Context) {
         let (tx, rx) = channel();
         let original: PathBuf = self.original.side.path.clone();
         let encoded: PathBuf = self.encoded.side.path.clone();
+        let ctx = ctx.clone();
         std::thread::spawn(move || {
             let score = (|| {
                 let mut source = crate::image_file::ImageFile::new_from_path(&original)?;
@@ -542,6 +543,7 @@ impl Compare {
                 crate::metric::ssimulacra2(&source.bitmap, &decoded)
             })();
             let _ = tx.send(score);
+            ctx.request_repaint();
         });
         self.score = Score::Running(rx);
     }

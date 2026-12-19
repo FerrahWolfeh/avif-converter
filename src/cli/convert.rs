@@ -41,7 +41,7 @@ pub struct Convert {
     /// Open a window that shows the encode as it goes, then compares the
     /// result with the original. One file only; skips the TUI.
     #[cfg(feature = "viewer")]
-    #[clap(short = 'v', long, default_value_t = false)]
+    #[clap(long, default_value_t = false)]
     pub view: bool,
 
     /// Print errors only.
@@ -274,6 +274,7 @@ fn report(
             ConvEvent::Error { path, error } => {
                 eprintln!("  {} {}: {error}", cross(), path.display());
             }
+            ConvEvent::Cancelled { .. } => {}
             ConvEvent::Finished { elapsed, .. } => {
                 if !quiet && total_files > 1 && total_orig > 0 {
                     println!(

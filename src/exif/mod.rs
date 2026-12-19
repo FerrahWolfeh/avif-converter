@@ -1,6 +1,5 @@
 use avif_converter::comfy;
 use color_eyre::eyre::Result;
-use exif::Tag;
 use png::text_metadata::TEXtChunk;
 
 /// Exif item and XMP packet for an AVIF made from a PNG.
@@ -52,55 +51,51 @@ pub fn metadata_from_png(info: &png::Info) -> Result<PngMetadata> {
 }
 
 fn create_exif_from_png_chunks(text_chunks: &[TEXtChunk]) -> Result<Option<Vec<u8>>> {
-    let mut entries: Vec<(Tag, Vec<u8>)> = Vec::new();
-
-    for chunk in text_chunks {
-        // Store chunks as UserComment
-        let comment = format!("{}: {}", chunk.keyword, chunk.text);
-        entries.push((Tag::UserComment, comment.into_bytes()));
-    }
-
-    if entries.is_empty() {
+    if text_chunks.is_empty() {
         return Ok(None);
     }
 
-    let mut exif_data: Vec<u8> = Vec::new();
+    let joined = text_chunks
+        .iter()
+        .map(|chunk| format!("{}: {}", chunk.keyword, chunk.text))
+        .collect::<Vec<_>>()
+        .join("\n");
 
-    // 1. TIFF Header
-    exif_data.extend_from_slice(&[0x4D, 0x4D, 0x00, 0x2A, 0x00, 0x00, 0x00, 0x08]); // Big-endian, offset to IFD
+    let mut comment = b"UNICODE\0".to_vec();
+    comment.extend(joined.encode_utf16().flat_map(u16::to_be_bytes));
 
-    // 2. IFD
-    let num_ifd_entries = entries.len() as u16;
-    exif_data.extend_from_slice(&num_ifd_entries.to_be_bytes());
+    // Big-endian TIFF: header (8) + IFD0 (1 entry: ExifIFDPointer -> offset 26)
+    // + Exif IFD (2 entries: ExifVersion inline, UserComment out-of-line at offset 56).
+    let exif_ifd_offset: u32 = 8 + 2 + 12 + 4; // 26
+    let comment_offset: u32 = exif_ifd_offset + 2 + 12 * 2 + 4; // 56
 
-    // Calculate the base offset for the tag values (after the IFD entries and next IFD offset)
-    let value_offset_base = 8 + 2 + (12 * num_ifd_entries as usize) + 4;
+    let mut out = Vec::with_capacity(4 + comment_offset as usize + comment.len());
+    // AVIF Exif item starts with the offset from here to the TIFF header.
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(b"MM\0\x2a\0\0\0\x08");
 
-    let mut current_value_offset = value_offset_base;
+    // IFD0: ExifIFDPointer (0x8769), LONG (4), count 1, inline offset.
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&0x8769u16.to_be_bytes());
+    out.extend_from_slice(&4u16.to_be_bytes());
+    out.extend_from_slice(&1u32.to_be_bytes());
+    out.extend_from_slice(&exif_ifd_offset.to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes()); // no next IFD
 
-    for (tag, value) in &entries {
-        // Entry: Tag, Type, Count, ValueOffset
-        exif_data.extend_from_slice(&tag.1.to_be_bytes()); // Tag
-        exif_data.extend_from_slice(&[0x00, 0x02]); // Type: ASCII (0x0002)
-        exif_data.extend_from_slice(&(value.len() as u32 + 1).to_be_bytes()); // Count (String length + null terminator)
-        exif_data.extend_from_slice(&(current_value_offset as u32).to_be_bytes()); // ValueOffset
-        current_value_offset += value.len() + 1;
-    }
+    // Exif IFD: sorted by tag (0x9000, 0x9286).
+    out.extend_from_slice(&2u16.to_be_bytes());
+    // ExifVersion (0x9000), UNDEFINED (7), count 4, inline "0232".
+    out.extend_from_slice(&0x9000u16.to_be_bytes());
+    out.extend_from_slice(&7u16.to_be_bytes());
+    out.extend_from_slice(&4u32.to_be_bytes());
+    out.extend_from_slice(b"0232");
+    // UserComment (0x9286), UNDEFINED (7), count len, offset.
+    out.extend_from_slice(&0x9286u16.to_be_bytes());
+    out.extend_from_slice(&7u16.to_be_bytes());
+    out.extend_from_slice(&(comment.len() as u32).to_be_bytes());
+    out.extend_from_slice(&comment_offset.to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes()); // no next IFD
 
-    exif_data.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // Next IFD offset (0 for none)
-
-    // 3. Tag Values
-    for (_, value) in &entries {
-        exif_data.extend_from_slice(value);
-        exif_data.push(0x00); // Null terminator
-    }
-
-    // 4. EXIF Header
-    let mut exif_header: Vec<u8> = vec![0x45, 0x78, 0x69, 0x66, 0x00, 0x00]; // "Exif\0\0"
-    let len_bytes = 6u32.to_be_bytes(); // Length of "Exif\0\0" + offset
-
-    exif_header.extend(exif_data);
-    exif_header.splice(0..0, len_bytes.iter().copied());
-
-    Ok(Some(exif_header))
+    out.extend_from_slice(&comment);
+    Ok(Some(out))
 }

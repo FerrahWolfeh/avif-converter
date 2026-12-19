@@ -3,7 +3,7 @@
 //! anywhere else).
 
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use image::{imageops::FilterType, DynamicImage, RgbImage};
@@ -62,7 +62,7 @@ pub struct PreviewPane {
 
 /// The terminal image for one state of one preview in one area.
 struct Cached {
-    source: *const LivePreview,
+    source: Weak<LivePreview>,
     generation: u64,
     area: Rect,
     mode: PreviewMode,
@@ -140,7 +140,9 @@ impl PreviewPane {
         let stale = match cache.as_ref() {
             None => true,
             Some(c) => {
-                !std::ptr::eq(c.source, Arc::as_ptr(source.preview))
+                c.source
+                    .upgrade()
+                    .is_none_or(|prev| !Arc::ptr_eq(&prev, source.preview))
                     || c.area != inner
                     || c.mode != self.mode
                     || (c.generation != generation && c.built.elapsed() >= self.interval())
@@ -148,7 +150,7 @@ impl PreviewPane {
         };
         if stale {
             *cache = Some(Cached {
-                source: Arc::as_ptr(source.preview),
+                source: Arc::downgrade(source.preview),
                 generation,
                 area: inner,
                 mode: self.mode,

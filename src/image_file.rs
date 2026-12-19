@@ -5,9 +5,11 @@ use imgref::Img;
 use log::debug;
 use rgb::FromSlice;
 use std::{
+    borrow::Cow,
     fs::{self, File},
     io::{BufReader, Cursor, Read, Seek},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use crate::{exif::metadata_from_png, name_fun::Name};
@@ -31,15 +33,6 @@ pub struct ImageFile {
     pub encoded_data: Vec<u8>,
     pub height: u32,
     pub width: u32,
-}
-
-impl Drop for ImageFile {
-    fn drop(&mut self) {
-        // Explicitly clear large data structures on drop to aid memory management
-        self.encoded_data.clear();
-        self.exif_data.clear();
-        self.xmp_data.clear();
-    }
 }
 
 impl ImageFile {
@@ -85,53 +78,24 @@ impl ImageFile {
         format: ImageFormat,
         remove_alpha: bool,
     ) -> Result<()> {
-        if format == ImageFormat::Png {
+        let mut raw_image = if format == ImageFormat::Png {
             let mut buffer = Vec::new();
             reader.read_to_end(&mut buffer)?;
 
             let png_reader = png::Decoder::new(Cursor::new(&buffer)).read_info()?;
-            let info = png_reader.info();
-            let metadata = metadata_from_png(info)?;
+            let metadata = metadata_from_png(png_reader.info())?;
             self.exif_data = metadata.exif;
             self.xmp_data = metadata.xmp;
             drop(png_reader);
 
-            let image_data = Reader::with_format(Cursor::new(buffer), ImageFormat::Png);
-            let mut raw_image = image_data.decode()?;
-
-            let (width, height) = (raw_image.width(), raw_image.height());
-
-            if width < 32 {
-                bail!("Image width too small for encode!");
-            }
-
-            if remove_alpha && raw_image.color().has_alpha() {
-                debug!("Replacing transparent pixels with black");
-                let mut black_square = ImageBuffer::new(width, height);
-
-                for (_, _, pixel) in black_square.enumerate_pixels_mut() {
-                    *pixel = image::Rgba([0, 0, 0, 255]);
-                }
-
-                overlay(&mut black_square, &raw_image, 0, 0);
-
-                raw_image = DynamicImage::ImageRgba8(black_square);
-            }
-
-            self.bitmap = raw_image;
-            self.format = format;
-            self.width = width;
-            self.height = height;
-
-            return Ok(());
-        }
-
-        // For non-PNG images, use a generic reader
-        let mut image_data = Reader::with_format(BufReader::new(reader), format);
-
-        image_data.set_format(format);
-
-        let mut raw_image = image_data.decode()?;
+            Reader::with_format(Cursor::new(buffer), ImageFormat::Png).decode()?
+        } else if format == ImageFormat::Avif {
+            let mut buffer = Vec::new();
+            reader.read_to_end(&mut buffer)?;
+            crate::decoder::decode_avif(&buffer)?
+        } else {
+            Reader::with_format(BufReader::new(reader), format).decode()?
+        };
 
         let (width, height) = (raw_image.width(), raw_image.height());
 
@@ -171,41 +135,53 @@ impl ImageFile {
         !self.bitmap.as_bytes().is_empty()
     }
 
-    /// Encodes the image with `encoder`, adding this file's Exif.
-    pub fn convert_to_avif_stored(
-        &mut self,
-        mut encoder: Encoder,
-        remove_alpha: bool,
-    ) -> Result<u64> {
+    /// Encodes the image with `encoder`, adding this file's Exif and XMP.
+    pub fn convert_to_avif_stored(&mut self, encoder: Encoder, remove_alpha: bool) -> Result<u64> {
         if !self.is_loaded() {
             self.load_image_data(remove_alpha)?;
         }
 
         assert!(!self.bitmap.as_bytes().is_empty());
 
-        if !self.exif_data.is_empty() {
-            encoder = encoder.with_exif_data(self.exif_data.clone());
-        }
-        encoder = encoder.with_xmp_data(self.xmp_data.clone());
+        let encoder = encoder
+            .with_exif_data(self.exif_data.clone())
+            .with_xmp_data(self.xmp_data.clone());
+        let (w, h) = (self.width as usize, self.height as usize);
 
-        self.encoded_data = if self.has_transparency() {
-            debug!("{} has transparency, encoding alpha.", self.original_name());
-            let rgba = self.bitmap.to_rgba8();
-            let (w, h) = (self.width as usize, self.height as usize);
-            encoder.encode_rgba(Img::new(rgba.as_rgba(), w, h))?
+        let transparent_rgba = if self.bitmap.color().has_alpha() {
+            let rgba = match self.bitmap.as_rgba8() {
+                Some(img) => Cow::Borrowed(img),
+                None => Cow::Owned(self.bitmap.to_rgba8()),
+            };
+            rgba.pixels().any(|p| p.0[3] != 255).then_some(rgba)
         } else {
-            let rgb = self.bitmap.to_rgb8();
-            let (w, h) = (self.width as usize, self.height as usize);
+            None
+        };
+
+        self.encoded_data = if let Some(rgba) = transparent_rgba {
+            debug!("{} has transparency, encoding alpha.", self.original_name());
+            encoder.encode_rgba(Img::new(rgba.as_rgba(), w, h))?
+        } else if matches!(
+            self.bitmap,
+            DynamicImage::ImageRgb16(_)
+                | DynamicImage::ImageRgba16(_)
+                | DynamicImage::ImageLuma16(_)
+                | DynamicImage::ImageLumaA16(_)
+                | DynamicImage::ImageRgb32F(_)
+                | DynamicImage::ImageRgba32F(_)
+        ) {
+            let rgb16 = self.bitmap.to_rgb16();
+            encoder.encode_rgb16(Img::new(rgb16.as_rgb(), w, h))?
+        } else {
+            let rgb = match self.bitmap.as_rgb8() {
+                Some(img) => Cow::Borrowed(img),
+                None => Cow::Owned(self.bitmap.to_rgb8()),
+            };
             encoder.encode_rgb(Img::new(rgb.as_rgb(), w, h))?
         }
         .avif_file;
 
         Ok(self.encoded_data.len() as u64)
-    }
-
-    /// Any pixel not fully opaque; otherwise the alpha channel is dropped.
-    fn has_transparency(&self) -> bool {
-        self.bitmap.color().has_alpha() && self.bitmap.to_rgba8().pixels().any(|p| p.0[3] != 255)
     }
 
     /// Writes the AVIF next to the source, or to `path` (a file, or a
@@ -246,8 +222,13 @@ impl ImageFile {
             Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
             _ => PathBuf::from("."),
         };
+        static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
         fs::create_dir_all(&target_dir)?;
-        let temp_file_path = target_dir.join(format!(".{fname}.avif.tmp"));
+        let temp_file_path = target_dir.join(format!(
+            ".{fname}.{}.{}.avif.tmp",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
         fs::write(&temp_file_path, &self.encoded_data)?;
         if let Err(e) = fs::rename(&temp_file_path, &target_path) {
             let _ = fs::remove_file(&temp_file_path);

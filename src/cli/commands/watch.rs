@@ -100,7 +100,7 @@ fn convert(files: Vec<PathBuf>, encode: &EncodeArgs) {
             ConvEvent::Error { path, error } => {
                 eprintln!("  x {}: {error}", path.display())
             }
-            ConvEvent::Begin { .. } | ConvEvent::Finished { .. } => {}
+            ConvEvent::Begin { .. } | ConvEvent::Cancelled { .. } | ConvEvent::Finished { .. } => {}
         }
     }
 }

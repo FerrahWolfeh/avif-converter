@@ -23,6 +23,8 @@ mod xmp;
 
 pub use graph::Generation;
 
+use std::collections::HashSet;
+
 use exif::{Entries, Value};
 
 /// IFD0 tag holding `prompt:{…}`. Not used by any tag ExifTool knows.
@@ -263,7 +265,8 @@ pub fn tags(g: &Generation) -> Vec<[String; 3]> {
     for name in g.artists() {
         tags.push(tag("Artist", &name));
     }
-    tags.dedup();
+    let mut seen = HashSet::new();
+    tags.retain(|t| seen.insert(t.clone()));
     tags
 }
 
@@ -346,6 +349,43 @@ mod tests {
                 "ComfyUI/Artist/art-ist"
             ]
         );
+    }
+
+    #[test]
+    fn deduplicates_non_adjacent_tags_and_subjects() {
+        let g = Generation {
+            checkpoint: Some("models/same.safetensors".into()),
+            loras: vec![
+                ("dir1/dup.safetensors".into(), 0.5),
+                ("dir2/other.safetensors".into(), 0.8),
+                ("dir3/dup.safetensors".into(), 1.0),
+            ],
+            positive: Some("@same, @other".into()),
+            ..Generation::default()
+        };
+        let tag_list = tags(&g);
+        let joined: Vec<String> = tag_list.iter().map(|t| t.join("/")).collect();
+        assert_eq!(
+            joined,
+            [
+                "ComfyUI/Checkpoint/same",
+                "ComfyUI/LoRA/dup",
+                "ComfyUI/LoRA/other",
+                "ComfyUI/Artist/same",
+                "ComfyUI/Artist/other",
+            ]
+        );
+        let xmp = xmp::packet(&g, &tag_list);
+        let subjects = xmp
+            .split("<dc:subject>")
+            .nth(1)
+            .unwrap()
+            .split("</dc:subject>")
+            .next()
+            .unwrap();
+        assert_eq!(subjects.matches("<rdf:li>same</rdf:li>").count(), 1);
+        assert_eq!(subjects.matches("<rdf:li>dup</rdf:li>").count(), 1);
+        assert_eq!(subjects.matches("<rdf:li>other</rdf:li>").count(), 1);
     }
 
     #[test]
