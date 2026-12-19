@@ -2,56 +2,58 @@
 
 ## Project Overview
 
-This is a Rust-based command-line tool for batch converting images to the AVIF format. The application supports converting various image formats (JPEG, PNG, WebP, BMP) to AVIF with customizable quality, speed, and bit depth settings.
+AVIF Converter (v2.0) is a Rust-based toolkit for converting, inspecting, comparing, and watching images in the AVIF format. It also ships the encoder and ComfyUI metadata handling as a library (`default-features = false`) and as a Python module (`python/`, built with maturin) for the ComfyUI node.
 
 ### Key Features
 
-- **Batch Conversion**: Convert multiple images or entire directories
-- **File Watching**: Watch directories for new images and automatically convert them
-- **Quality Control**: Adjustable quality (1-100) and speed (1-10) settings
-- **Bit Depth Support**: 8, 10, or 12-bit encoding
-- **Naming Options**: Multiple output file naming strategies (MD5, SHA256, Blake2, Random, Same)
-- **Progress Tracking**: Visual progress bar and timing information
-- **SSIM Analysis**: Optional SSIM/PSNR quality measurement (feature-gated)
-- **Desktop Notifications**: Optional notifications upon completion
+- **Batch Conversion**: Convert multiple images or entire directories (JPEG, PNG, WebP, BMP, AVIF)
+- **Interactive TUI**: `ratatui` interface with live per-superblock progress and terminal preview (`kitty`, `sixel`, `iTerm2`, half blocks)
+- **Comparison Viewer**: `egui`/`eframe` window (`compare` subcommand, `--view`, or `v` in the TUI) with slider, flip, amplified difference, and live encode view
+- **Grid AVIF Support**: Splits oversized images into an AV1 `grid` of tiles (`--grid auto|off|<tile_size>`) so hardware decoders with size limits (e.g. Android) can open them
+- **SSIMULACRA 2 Scoring**: Optional perceptual quality scoring (`--score` and in the viewer)
+- **File Watching**: Recursive directory watcher (`watch` subcommand) that auto-converts new images
+- **ComfyUI Metadata**: Reads `prompt`/`workflow` JSON from PNGs or the Python binding and writes proper Exif (private IFD0 tags for ComfyUI frontend, `ImageDescription`/`Make`/`Model`/`UserComment`/dates) and XMP tags for photo managers like Immich
+- **Naming & Safety**: Output naming strategies (`same`, `md5`, `sha256`, `blake2`, `random`), originals kept by default (`--replace` deletes), existing outputs refused by default (`--overwrite` replaces)
+- **Early Cancellation**: Cooperative cancellation in the vendored `rav1e` loop (used by TUI `q` and Python `progress` callback exceptions)
+- **Desktop Notifications**: Optional notifications upon completion (`-N`/`--notify`)
 
 ## Project Structure
 
 ```shell
 src/
-├── main.rs           # Entry point
-├── cli/              # Command-line interface definitions
-│   ├── mod.rs        # CLI arguments; encoding flags (EncodeArgs)
-│   ├── convert.rs    # Converting: what runs when no command is given
-│   └── commands/     # Commands: watch, compare
-├── encoders/         # Image encoding implementations
-│   └── avif/         # AVIF encoder with rav1e backend
-├── decoders/         # Image decoding (referenced but not fully implemented)
-├── image_file.rs     # Image file handling and metadata
-├── name_fun.rs       # Output file naming strategies
-├── utils.rs          # Utility functions (threading, file parsing, etc.)
-├── console.rs        # Console output and notifications
-└── exif.rs           # EXIF data handling
+├── lib.rs            # Library crate root: `comfy` and `encoders`
+├── main.rs           # CLI / TUI entry point
+├── app/              # Interactive TUI (`ratatui`, tabs, settings, live preview)
+├── cli/              # CLI definitions
+│   ├── mod.rs        # Shared args & `EncodeArgs`
+│   ├── convert.rs    # Default conversion flow (no subcommand)
+│   └── commands/     # `watch` and `compare` subcommands
+├── comfy/            # ComfyUI prompt graph extraction, TIFF/Exif and XMP writers
+├── core/             # Conversion pipeline and `LivePreview`
+├── encoders/         # AVIF encoder (rav1e backend, alpha bleeding, ISOBMFF muxer, thumbnails)
+├── exif/             # PNG text chunk metadata extraction & fallback Exif writer
+├── isobmff/          # ISOBMFF box parser and Exif reader
+├── viewer/           # `egui` comparison window
+├── decoder.rs        # AVIF decoder (single & grid, I400/I420/I422/I444) using `dav1d`
+├── image_file.rs     # Image loading, alpha handling, encoding, atomic saving
+├── metric.rs         # SSIMULACRA 2 scoring
+├── name_fun.rs       # Output filename strategies
+├── console.rs        # Desktop notifications
+└── utils.rs          # File discovery and thread helpers
+
+python/               # PyO3/maturin Python bindings (`avif_converter.encode`)
+vendor/rav1e/         # Vendored & pruned still-image rav1e (patches marked `avif-converter:`)
 ```
-
-## Core Technologies
-
-- **Rust**: Primary language
-- **rav1e**: AV1 encoder for AVIF encoding
-- **image crate**: Image format support (PNG, JPEG, WebP, BMP, AVIF)
-- **clap**: Command-line argument parsing
-- **notify**: File system watching
-- **indicatif**: Progress bars
-- **rayon**: Parallel processing (SSIM feature)
 
 ## Building and Running
 
-### Dependencies
+### Cargo Features
 
-- Rust toolchain (edition 2021)
-- Cargo package manager
+- `cli` (default): Command-line interface, TUI, image decoding/loading, SSIMULACRA 2 scoring
+- `viewer` (default, implies `cli`): `egui`/`eframe` comparison window
+- Library-only build: `default-features = false` (only `comfy` and `encoders`, used by `python/`)
 
-### Build Commands
+### Build & Test Commands
 
 ```bash
 # Development build
@@ -60,113 +62,54 @@ cargo build
 # Release build
 cargo build --release
 
-# Install locally
-cargo install --path .
+# Run Rust tests (workspace excludes vendored rav1e)
+cargo test -p avif-converter
+
+# Check Python bindings crate
+cargo check -p avif-converter-py
+
+# Lint
+cargo clippy --workspace --exclude rav1e --all-targets
+
+# Format ONLY edited project files (never run plain `cargo fmt`: it reformats vendor/rav1e)
+rustfmt src/path/to/file.rs
 ```
-
-### Key Features Flags
-
-- `ssim`: Enable SSIM/PSNR quality analysis (enabled by default)
 
 ## Usage
 
-### Basic Conversion
-
 ```bash
-# Convert a single file
-avif-converter input.jpg
-
-# Convert all images in a directory
+# Convert a single file or directory (no subcommand)
+avif-converter input.png
 avif-converter /path/to/images/
 
-# Convert with custom quality and speed
-avif-converter --quality 85 --speed 6 input.png
+# Custom quality, speed, bit depth, grid, and SSIMULACRA 2 score
+avif-converter -q 85 -s 6 -d 10 --grid auto --score input.png
+
+# Open the viewer live while encoding a single file
+avif-converter --view input.png
+
+# Compare an existing source image with its AVIF
+avif-converter compare original.png output.avif
+
+# Watch a directory for new images (options go after the subcommand)
+avif-converter watch -q 80 /path/to/images/
+
+# Delete originals after saving (--replace) or overwrite existing outputs (--overwrite)
+avif-converter --replace --overwrite input.png
 ```
 
-### Advanced Options
+### Runtime Defaults
 
-```bash
-# Convert with specific bit depth (8, 10, or 12)
-avif-converter --bit-depth 12 input.png
-
-# Delete the originals once converted (they are kept by default)
-avif-converter --replace input.jpg
-
-# Use specific thread count
-avif-converter --threads 4 /path/to/images/
-
-# Watch directory for new files
-avif-converter watch /path/to/images/
-```
-
-### Naming Strategies
-
-- `--name-type same` (default): Use same name as input file
-- `--name-type md5`: Hash output filename with MD5
-- `--name-type sha256`: Hash output filename with SHA256
-- `--name-type blake2`: Hash output filename with Blake2
-- `--name-type random`: Generate random output filename
-
-An existing file with the output's name is left alone (an error for that
-image) unless it already holds the same AVIF; `--overwrite` writes over it.
+- Quality: 1–100 (default: `70`)
+- Speed: 1–10 (default: `4`)
+- Bit depth: 8, 10, 12 (default: `10`)
+- Grid: `auto`
+- Threads: `0` (all CPU cores)
+- Name type: `same`
 
 ## Development Guidelines
 
-### Code Structure
-
-1. **Modular Design**: Separate concerns into modules (CLI, encoding, file handling)
-2. **Error Handling**: Use `color_eyre` for comprehensive error reporting
-3. **Performance**: Utilize thread pools for parallel processing
-4. **Safety**: Atomic operations for shared state in multithreaded contexts
-
-### Testing
-
-The project currently lacks explicit unit tests but has a comprehensive integration-style command structure.
-
-### Logging
-
-Uses the `log` and `env_logger` crates for debug and trace level logging.
-
-## Key Implementation Details
-
-### Encoding Process
-
-1. Image files are loaded and decoded using the `image` crate
-2. Images are processed with optional alpha channel handling
-3. AVIF encoding is performed using the custom `rav1e`-based encoder
-4. Output files are written atomically via temporary files
-5. Optional original file removal after successful conversion
-
-### Threading Model
-
-- Uses `threadpool` crate for managing encoder threads
-- Configurable thread count with automatic CPU core detection
-- Thread priority settings for performance tuning
-
-### File Watching
-
-- Implemented using the `notify` crate
-- Watches directories recursively for new image files
-- Automatically converts newly added images
-
-## Configuration
-
-### Cargo.toml Features
-
-- `ssim`: Enables SSIM/PSNR quality measurement features
-- Default features include SSIM support
-
-### Runtime Configuration
-
-- Quality: 1-100 (default: 70)
-- Speed: 1-10 (default: 4)
-- Bit Depth: 8, 10, 12 (default: 10)
-- Threads: Auto-detected CPU count (default: 0 for auto)
-- Naming: same name as the input (default: same)
-
-## Desktop Integration
-
-### Services
-
-- Includes `.desktop` files for GUI integration
-- Supports desktop notifications via `notify-rust`
+- Keep all code, comments, commits, and UI text in English.
+- **Do not run plain `cargo fmt`** — it reformats `vendor/rav1e/`. Run `rustfmt` only on specific files in `src/` and `python/src/`.
+- Patches inside `vendor/rav1e/` are marked with `avif-converter:` comments. See `vendor/rav1e/README.md` for details.
+- `SpeedTweaks::from_my_preset` (`src/encoders/avif/encode.rs`) keeps CDEF and LRF enabled even at high quality to favor size × quality on anime/illustrations.
