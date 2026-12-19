@@ -312,6 +312,8 @@ pub struct Encoder {
     bit_depth: u8,
     /// Exif data
     exif: Vec<u8>,
+    /// XMP packet
+    xmp: Vec<u8>,
     grid: GridMode,
     progress: Option<Arc<EncodeProgress>>,
     preview: Option<Arc<dyn Preview>>,
@@ -335,6 +337,7 @@ impl Encoder {
             threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
             bit_depth: 10,
             exif: vec![],
+            xmp: vec![],
             grid: GridMode::default(),
             progress: None,
             preview: None,
@@ -417,6 +420,13 @@ impl Encoder {
     pub fn with_exif_data(mut self, exif: Vec<u8>) -> Self {
         assert!(!exif.is_empty());
         self.exif = exif;
+        self
+    }
+
+    /// Adds an XMP packet (RDF/XML) as the image's XMP item.
+    #[must_use]
+    pub fn with_xmp_data(mut self, xmp: Vec<u8>) -> Self {
+        self.xmp = xmp;
         self
     }
 }
@@ -635,7 +645,8 @@ impl Encoder {
             .set_color_primaries(constants::ColorPrimaries::Bt709)
             .set_transfer_characteristics(constants::TransferCharacteristics::Srgb)
             .set_level(level.0)
-            .set_exif(self.exif.clone());
+            .set_exif(self.exif.clone())
+            .set_xmp(self.xmp.clone());
 
         fn slices(tiles: &[Vec<u8>]) -> Vec<&[u8]> {
             tiles.iter().map(Vec::as_slice).collect()

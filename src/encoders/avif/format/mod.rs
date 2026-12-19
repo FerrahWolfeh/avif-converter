@@ -33,6 +33,7 @@ pub struct Aviffy {
     /// AV1 `seq_level_idx` written in `av1C`; must match the bitstream.
     level_idx: u8,
     exif: Option<Vec<u8>>,
+    xmp: Option<Vec<u8>>,
 }
 
 /// How an image is split into equally sized, separately coded tiles (an
@@ -136,6 +137,7 @@ impl Aviffy {
             level_idx: 31,
             colr: Default::default(),
             exif: None,
+            xmp: None,
         }
     }
 
@@ -292,6 +294,8 @@ impl Aviffy {
         let tile_ids = |first: u16| first..first + tiles as u16;
         let color_tile_ids = tile_ids(4);
         let alpha_tile_ids = tile_ids(4 + tiles as u16);
+        // After every tile id, so the ids above stay as they were.
+        let xmp_id = alpha_tile_ids.end;
         const ESSENTIAL_BIT: u8 = 0x80;
         let color_depth_bits = depth_bits;
         let alpha_depth_bits = depth_bits; // Sadly, the spec requires these to match.
@@ -336,6 +340,7 @@ impl Aviffy {
             typ: FourCC(*b"av01"),
             name: "",
             hidden,
+            content_type: "",
         };
 
         match grid {
@@ -357,6 +362,7 @@ impl Aviffy {
                     typ: FourCC(*b"grid"),
                     name: "",
                     hidden: false,
+                    content_type: "",
                 });
                 ipma_entries.push(IpmaEntry {
                     item_id: color_image_id,
@@ -392,6 +398,7 @@ impl Aviffy {
                 typ: FourCC(*b"Exif"),
                 name: "",
                 hidden: false,
+                content_type: "",
             });
 
             iloc_items.push(IlocItem {
@@ -401,6 +408,25 @@ impl Aviffy {
 
             irefs.push(IrefEntryBox {
                 from_id: exif_id,
+                to_ids: vec![color_image_id],
+                typ: FourCC(*b"cdsc"),
+            });
+        }
+
+        if let Some(xmp_data) = self.xmp.as_deref() {
+            image_items.push(InfeBox {
+                id: xmp_id,
+                typ: FourCC(*b"mime"),
+                name: "XMP",
+                hidden: false,
+                content_type: "application/rdf+xml",
+            });
+            iloc_items.push(IlocItem {
+                id: xmp_id,
+                extents: [IlocExtent { data: xmp_data }],
+            });
+            irefs.push(IrefEntryBox {
+                from_id: xmp_id,
                 to_ids: vec![color_image_id],
                 typ: FourCC(*b"cdsc"),
             });
@@ -463,6 +489,7 @@ impl Aviffy {
                         typ: FourCC(*b"grid"),
                         name: "",
                         hidden: false,
+                        content_type: "",
                     });
                     ipma_entries.push(IpmaEntry {
                         item_id: alpha_image_id,
@@ -640,6 +667,14 @@ impl Aviffy {
     #[inline]
     pub fn set_exif(&mut self, exif: Vec<u8>) -> &mut Self {
         self.exif = (!exif.is_empty()).then_some(exif);
+        self
+    }
+
+    /// Set XMP metadata (an RDF/XML packet) to be included as a `mime` item.
+    /// Empty data means no XMP item.
+    #[inline]
+    pub fn set_xmp(&mut self, xmp: Vec<u8>) -> &mut Self {
+        self.xmp = (!xmp.is_empty()).then_some(xmp);
         self
     }
 

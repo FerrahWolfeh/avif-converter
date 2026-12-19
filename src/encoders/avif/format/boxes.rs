@@ -194,6 +194,8 @@ pub struct InfeBox {
     pub name: &'static str,
     /// Not meant to be shown on its own (e.g. a tile of a `grid`).
     pub hidden: bool,
+    /// MIME type of a `mime` item; empty for other items.
+    pub content_type: &'static str,
 }
 
 impl MpegBox for InfeBox {
@@ -204,6 +206,7 @@ impl MpegBox for InfeBox {
         + 2 // item_protection_index
         + 4 // type
         + self.name.len() + 1 // nul-terminated
+        + if self.content_type.is_empty() { 0 } else { self.content_type.len() + 1 }
     }
 
     fn write<B: WriterBackend>(&self, w: &mut Writer<B>) -> Result<(), B::Error> {
@@ -213,7 +216,12 @@ impl MpegBox for InfeBox {
         b.u16(0)?;
         b.push(&self.typ.0)?;
         b.push(self.name.as_bytes())?;
-        b.u8(0)
+        b.u8(0)?;
+        if !self.content_type.is_empty() {
+            b.push(self.content_type.as_bytes())?;
+            b.u8(0)?;
+        }
+        Ok(())
     }
 }
 

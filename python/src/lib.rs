@@ -3,6 +3,7 @@
 
 use std::str::FromStr;
 
+use avif_converter::comfy;
 use avif_converter::encoders::avif::encode::{Encoder, GridMode};
 use imgref::Img;
 use numpy::{PyArrayDyn, PyArrayMethods, PyUntypedArrayMethods};
@@ -29,8 +30,19 @@ enum Pixels {
 /// as Android's), "off", or the largest tile side in pixels. `exif` takes
 /// Pillow's `Image.Exif.tobytes()` (starting with "Exif\0\0") or bare TIFF
 /// data. `threads=0` uses every core.
+///
+/// For a ComfyUI generation, give `prompt` and `workflow` (ComfyUI's
+/// hidden PROMPT and EXTRA_PNGINFO["workflow"], as dicts or JSON) instead
+/// of `exif`: the file gets Exif the ComfyUI frontend reads back, with the
+/// positive prompt as description and the checkpoint as camera model, and
+/// XMP tags for Immich. `node_id` is the saving node's UNIQUE_ID, to find
+/// the sampler behind the image; `created` is when it was made, in ISO
+/// 8601 with the UTC offset (`datetime.now().astimezone().isoformat()`).
 #[pyfunction]
-#[pyo3(signature = (image, *, quality=80.0, speed=6, bit_depth=10, grid="auto", threads=0, exif=None))]
+#[pyo3(signature = (
+    image, *, quality=80.0, speed=6, bit_depth=10, grid="auto", threads=0, exif=None,
+    prompt=None, workflow=None, node_id=None, created=None,
+))]
 #[allow(clippy::too_many_arguments)]
 fn encode<'py>(
     py: Python<'py>,
@@ -41,6 +53,10 @@ fn encode<'py>(
     grid: &str,
     threads: usize,
     exif: Option<&[u8]>,
+    prompt: Option<&Bound<'py, PyAny>>,
+    workflow: Option<&Bound<'py, PyAny>>,
+    node_id: Option<&Bound<'py, PyAny>>,
+    created: Option<&str>,
 ) -> PyResult<Bound<'py, PyBytes>> {
     if !(1.0..=100.0).contains(&quality) {
         return Err(PyValueError::new_err("quality must be 1 to 100"));
@@ -62,7 +78,39 @@ fn encode<'py>(
     if threads > 0 {
         encoder = encoder.with_num_threads(threads);
     }
-    if let Some(exif) = exif.filter(|e| !e.is_empty()) {
+    let prompt = prompt.filter(|p| !p.is_none()).map(json_text).transpose()?;
+    let workflow = workflow
+        .filter(|w| !w.is_none())
+        .map(json_text)
+        .transpose()?;
+    if prompt.is_some() || workflow.is_some() {
+        if exif.is_some_and(|e| !e.is_empty()) {
+            return Err(PyValueError::new_err(
+                "give exif or prompt/workflow, not both",
+            ));
+        }
+        let created = created
+            .map(|c| {
+                comfy::Timestamp::parse(c).ok_or_else(|| {
+                    PyValueError::new_err("created must be an ISO 8601 date and time")
+                })
+            })
+            .transpose()?;
+        let node_id = node_id
+            .filter(|n| !n.is_none())
+            .map(|n| n.str())
+            .transpose()?;
+        let node_id = node_id.as_ref().map(|n| n.to_string());
+        let metadata = comfy::metadata(
+            prompt.as_deref(),
+            workflow.as_deref(),
+            node_id.as_deref(),
+            created.as_ref(),
+        );
+        encoder = encoder
+            .with_exif_data(metadata.exif)
+            .with_xmp_data(metadata.xmp);
+    } else if let Some(exif) = exif.filter(|e| !e.is_empty()) {
         encoder = encoder.with_exif_data(exif_item(exif)?);
     }
 
@@ -152,6 +200,15 @@ fn rgb_only((_, _, c): (usize, usize, usize)) -> PyResult<()> {
 
 fn float_to_u16(v: f32) -> u16 {
     (v.clamp(0., 1.) * 65535.).round() as u16
+}
+
+/// A str as it is, anything else through `json.dumps`.
+fn json_text(value: &Bound<'_, PyAny>) -> PyResult<String> {
+    if let Ok(s) = value.extract::<String>() {
+        return Ok(s);
+    }
+    let json = value.py().import("json")?;
+    json.call_method1("dumps", (value,))?.extract()
 }
 
 /// AVIF's Exif item: the offset of the TIFF header, then the data.

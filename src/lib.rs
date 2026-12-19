@@ -2,4 +2,5 @@
 //! command line and TUI; build with `default-features = false` to leave
 //! their dependencies out.
 
+pub mod comfy;
 pub mod encoders;

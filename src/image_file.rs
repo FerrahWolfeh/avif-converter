@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{exif::create_exif_from_png_chunks, name_fun::Name};
+use crate::{exif::metadata_from_png, name_fun::Name};
 
 #[derive(Debug, Clone)]
 pub struct FileMetadata {
@@ -25,6 +25,7 @@ pub struct FileMetadata {
 pub struct ImageFile {
     pub metadata: FileMetadata,
     pub exif_data: Vec<u8>,
+    pub xmp_data: Vec<u8>,
     pub format: ImageFormat,
     pub bitmap: DynamicImage,
     pub encoded_data: Vec<u8>,
@@ -37,6 +38,7 @@ impl Drop for ImageFile {
         // Explicitly clear large data structures on drop to aid memory management
         self.encoded_data.clear();
         self.exif_data.clear();
+        self.xmp_data.clear();
     }
 }
 
@@ -68,6 +70,7 @@ impl ImageFile {
                 size: path.metadata()?.len(),
             },
             exif_data: vec![],
+            xmp_data: vec![],
             bitmap: DynamicImage::new_rgba8(0, 0),
             encoded_data: vec![],
             height: 0,
@@ -88,9 +91,9 @@ impl ImageFile {
 
             let png_reader = png::Decoder::new(Cursor::new(&buffer)).read_info()?;
             let info = png_reader.info();
-            if let Some(exif) = create_exif_from_png_chunks(&info.uncompressed_latin1_text)? {
-                self.exif_data = exif;
-            }
+            let metadata = metadata_from_png(info)?;
+            self.exif_data = metadata.exif;
+            self.xmp_data = metadata.xmp;
             drop(png_reader);
 
             let image_data = Reader::with_format(Cursor::new(buffer), ImageFormat::Png);
@@ -183,6 +186,7 @@ impl ImageFile {
         if !self.exif_data.is_empty() {
             encoder = encoder.with_exif_data(self.exif_data.clone());
         }
+        encoder = encoder.with_xmp_data(self.xmp_data.clone());
 
         self.encoded_data = if self.has_transparency() {
             debug!("{} has transparency, encoding alpha.", self.original_name());
