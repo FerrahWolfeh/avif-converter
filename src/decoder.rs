@@ -14,7 +14,10 @@ use crate::isobmff::{self, CodedImage};
 /// 16 for 10 and 12-bit ones.
 pub fn decode_avif(data: &[u8]) -> Result<DynamicImage> {
     let coded = isobmff::coded_images(data).map_err(|e| eyre!("AVIF: {e}"))?;
-    let color = Planes::decode(&coded.color)?;
+    let mut color = Planes::decode(&coded.color)?;
+    if color.matrix == MatrixCoefficients::Unspecified {
+        color.matrix = container_matrix(data);
+    }
     let alpha = coded.alpha.as_ref().map(Planes::decode).transpose()?;
     if alpha
         .as_ref()
@@ -44,6 +47,18 @@ pub fn decode_avif(data: &[u8]) -> Result<DynamicImage> {
         }
     };
     Ok(image)
+}
+
+/// The matrix for a bitstream that names none (common outside our encoder):
+/// the container's `nclx`, or BT.601 as libavif and browsers assume.
+fn container_matrix(data: &[u8]) -> MatrixCoefficients {
+    let matrix = isobmff::parse_bytes(data).ok().and_then(|f| f.props.matrix);
+    match matrix {
+        Some(0) => MatrixCoefficients::Identity,
+        Some(1) => MatrixCoefficients::BT709,
+        Some(9) => MatrixCoefficients::BT2020NonConstantLuminance,
+        _ => MatrixCoefficients::ST170M,
+    }
 }
 
 fn to_u8(v: &[f32]) -> Vec<u8> {
@@ -272,6 +287,16 @@ mod tests {
             for (got, want) in p.iter().zip(want) {
                 assert!(got.abs_diff(want) <= 6, "({x}, {y}): {p:?} vs {want:?}");
             }
+        }
+    }
+
+    /// Made by ffmpeg: 4:2:0, limited range, solid red, no matrix named.
+    #[test]
+    fn assumes_bt601_when_no_matrix_is_named() {
+        let avif = include_bytes!("testdata/unspecified_matrix.avif");
+        let p = decode_avif(avif).unwrap().to_rgb8().get_pixel(32, 32).0;
+        for (got, want) in p.iter().zip([255u8, 0, 0]) {
+            assert!(got.abs_diff(want) <= 4, "{p:?}");
         }
     }
 

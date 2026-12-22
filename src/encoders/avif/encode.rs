@@ -572,7 +572,7 @@ impl Encoder {
             height: tile_height,
             bit_depth: self.bit_depth.into(),
             quantizer: quantizer.into(),
-            speed: SpeedTweaks::from_my_preset(self.speed, quantizer),
+            speed: SpeedTweaks::from_my_preset(self.speed),
             threads,
             level,
             chroma_sampling,
@@ -757,19 +757,17 @@ struct SpeedTweaks {
 }
 
 impl SpeedTweaks {
-    pub fn from_my_preset(speed: u8, quantizer: u8) -> Self {
-        let low_quality = quantizer > quality_to_quantizer(55.);
-        let high_quality = quantizer < quality_to_quantizer(80.);
-        let max_block_size = if high_quality { 16 } else { 64 };
-
+    /// The same at every quality. ravif changes some of these at high or low
+    /// quality; on illustrations, at equal SSIMULACRA 2, that made files 2-4%
+    /// bigger.
+    pub fn from_my_preset(speed: u8) -> Self {
         Self {
             speed_preset: speed,
 
             partition_range: Some(match speed {
-                0 => (4, 64.min(max_block_size)),
-                1 if low_quality => (4, 64.min(max_block_size)),
-                2 if low_quality => (4, 32.min(max_block_size)),
-                1..=4 => (4, 16),
+                0 | 1 => (4, 64),
+                2 => (4, 32),
+                3 | 4 => (4, 16),
                 5..=8 => (8, 16),
                 _ => (16, 16),
             }),
@@ -782,16 +780,16 @@ impl SpeedTweaks {
             // big blocks disabled at 3
 
             // these two are together?
-            rdo_tx_decision: Some(speed <= 4 && !high_quality), // it tends to blur subtle textures
+            rdo_tx_decision: Some(speed <= 4),
             reduced_tx_set: Some(speed == 4 || speed >= 9), // It interacts with tx_domain_distortion too?
 
             // 4px blocks disabled at 5
             fine_directional_intra: Some(speed <= 6),
-            fast_deblock: Some(speed >= 7 && !high_quality), // mixed bag?
+            fast_deblock: Some(speed >= 7), // mixed bag?
 
             // 8px blocks disabled at 8
-            lrf: Some(speed <= 8), // loop restoration helps size and quality even at high quality
-            cdef: Some(speed <= 9), // CDEF helps size and quality even at high quality
+            lrf: Some(speed <= 8),
+            cdef: Some(speed <= 9),
 
             inter_tx_split: Some(speed >= 9), // mixed bag even when it works, and it backfires if not used together with reduced_tx_set
             tx_domain_rate: Some(speed >= 10), // 20% faster, but also 10% larger files!
@@ -805,7 +803,7 @@ impl SpeedTweaks {
                 3 => 512,
                 4 => 256,
                 _ => 128,
-            } * if high_quality { 2 } else { 1 },
+            },
         }
     }
 
