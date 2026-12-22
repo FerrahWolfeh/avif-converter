@@ -668,8 +668,8 @@ impl Encoder {
 
         let mut aviffy = Aviffy::new();
         aviffy
-            .matrix_coefficients(constants::MatrixCoefficients::Bt601)
-            .premultiplied_alpha(false)
+            .set_matrix_coefficients(constants::MatrixCoefficients::Bt601)
+            .set_premultiplied_alpha(false)
             .set_color_primaries(if has_icc {
                 constants::ColorPrimaries::Unspecified
             } else {

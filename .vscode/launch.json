@@ -20,7 +20,7 @@
                 }
             },
             "args": [
-                "avif",
+                "--no-tui",
                 "-s",
                 "6",
                 "--benchmark",
@@ -44,13 +44,7 @@
                     "kind": "bin"
                 }
             },
-            "args": [
-                "-s",
-                "6",
-                "-k",
-                "--ssim",
-                "/mnt/ram/97297934f6fb8517c46c6492e4875458.png"
-            ],
+            "args": [],
             "cwd": "${workspaceFolder}"
         }
     ]

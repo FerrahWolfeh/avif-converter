@@ -1,12 +1,13 @@
 pkgname=avif-converter-git
-pkgver=1.10.1
+pkgver=2.0.0
 pkgrel=1
 source=("git+https://github.com/FerrahWolfeh/avif-converter.git")
 sha256sums=('SKIP')
 pkgdesc='Custom avif image converter made with Rust'
 arch=('i686' 'x86_64' 'armv7h' 'aarch64')
-license=('GPL3')
-makedepends=('cargo' 'nasm')
+license=('GPL-3.0-only')
+depends=('dav1d' 'gcc-libs')
+makedepends=('cargo' 'git' 'nasm' 'pkgconf')
 
 build () {
   cd "$srcdir/avif-converter"

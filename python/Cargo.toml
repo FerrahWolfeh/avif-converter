@@ -2,7 +2,7 @@
 name = "avif-converter-py"
 description = "Python bindings to avif-converter's AVIF encoder"
 authors = ["Ferrah Aiko <ferrahwolfeh@proton.me>"]
-license = "MIT"
+license = "GPL-3.0-only"
 version = "0.1.0"
 edition = "2021"
 publish = false

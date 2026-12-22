@@ -13,6 +13,7 @@ AVIF Converter (v2.0) is a Rust-based toolkit for converting, inspecting, compar
 - **SSIMULACRA 2 Scoring**: Optional perceptual quality scoring (`--score` and in the viewer)
 - **File Watching**: Recursive directory watcher (`watch` subcommand) that auto-converts new images
 - **ComfyUI Metadata**: Reads `prompt`/`workflow` JSON from PNGs or the Python binding and writes proper Exif (private IFD0 tags for ComfyUI frontend, `ImageDescription`/`Make`/`Model`/`UserComment`/dates) and XMP tags for photo managers like Immich
+- **Source Metadata**: JPEG, WebP and PNG sources keep their Exif, XMP and RGB ICC profile; the Exif orientation is applied to the pixels
 - **Naming & Safety**: Output naming strategies (`same`, `md5`, `sha256`, `blake2`, `random`), originals kept by default (`--replace` deletes), existing outputs refused by default (`--overwrite` replaces)
 - **Early Cancellation**: Cooperative cancellation in the vendored `rav1e` loop (used by TUI `q` and Python `progress` callback exceptions)
 - **Desktop Notifications**: Optional notifications upon completion (`-N`/`--notify`)
@@ -31,7 +32,7 @@ src/
 ├── comfy/            # ComfyUI prompt graph extraction, TIFF/Exif and XMP writers
 ├── core/             # Conversion pipeline and `LivePreview`
 ├── encoders/         # AVIF encoder (rav1e backend, alpha bleeding, ISOBMFF muxer, thumbnails)
-├── exif/             # PNG text chunk metadata extraction & fallback Exif writer
+├── exif/             # Metadata carried over from the source (Exif, XMP, ICC, orientation, PNG text)
 ├── isobmff/          # ISOBMFF box parser and Exif reader
 ├── viewer/           # `egui` comparison window
 ├── decoder.rs        # AVIF decoder (single & grid, I400/I420/I422/I444) using `dav1d`
@@ -112,4 +113,4 @@ avif-converter --replace --overwrite input.png
 - Keep all code, comments, commits, and UI text in English.
 - **Do not run plain `cargo fmt`** — it reformats `vendor/rav1e/`. Run `rustfmt` only on specific files in `src/` and `python/src/`.
 - Patches inside `vendor/rav1e/` are marked with `avif-converter:` comments. See `vendor/rav1e/README.md` for details.
-- `SpeedTweaks::from_my_preset` (`src/encoders/avif/encode.rs`) keeps CDEF and LRF enabled even at high quality to favor size × quality on anime/illustrations.
+- `SpeedTweaks::from_my_preset` (`src/encoders/avif/encode.rs`) depends on speed only. ravif's quality-dependent switches made files 2-4% bigger at equal SSIMULACRA 2; measure before bringing any back.

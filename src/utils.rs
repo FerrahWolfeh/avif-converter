@@ -4,8 +4,7 @@ use walkdir::WalkDir;
 
 use crate::image_file::ImageFile;
 
-/// Finds the supported images under `paths`, sorted by path.
-/// Image files under `paths`. Directories are searched (down to `depth`)
+/// The images under `paths`, sorted by path. Directories are searched (down to `depth`)
 /// without their `.avif` files, which are our own output; an `.avif` named
 /// on its own is taken.
 pub fn parse_files(paths: &[PathBuf], depth: Option<usize>) -> Vec<ImageFile> {

@@ -1,13 +1,7 @@
 //! # AVIF image serializer (muxer)
 //!
-//! ## Usage
-//!
-//! 1. Compress pixels using an AV1 encoder, such as [rav1e](https://lib.rs/rav1e). [libaom](https://lib.rs/libaom-sys) works too.
-//!
-//! 2. Call `avif_serialize::serialize_to_vec(av1_data, None, width, height, 8)`
-//!
-//! See [cavif](https://github.com/kornelski/cavif-rs) for a complete implementation.
-#![allow(dead_code)]
+//! Derived from [avif-serialize](https://github.com/kornelski/avif-serialize);
+//! see `LICENSE-avif-serialize`. Give [`Aviffy`] the AV1 payloads.
 
 mod boxes;
 pub mod constants;
@@ -24,12 +18,6 @@ use crate::encoders::avif::format::boxes::*;
 pub struct Aviffy {
     premultiplied_alpha: bool,
     colr: ColrBox,
-    min_seq_profile: u8,
-    chroma_subsampling: (bool, bool),
-    monochrome: bool,
-    width: u32,
-    height: u32,
-    bit_depth: u8,
     /// AV1 `seq_level_idx` written in `av1C`; must match the bitstream.
     level_idx: u8,
     exif: Option<Vec<u8>>,
@@ -82,38 +70,6 @@ impl GridLayout {
     }
 }
 
-/// Makes an AVIF file given encoded AV1 data (create the data with [`rav1e`](https://lib.rs/rav1e))
-///
-/// `color_av1_data` is already-encoded AV1 image data for the color channels (YUV, RGB, etc.).
-/// [You can parse this information out of AV1 payload with `avif-parse`](https://docs.rs/avif-parse/latest/avif_parse/struct.AV1Metadata.html).
-///
-/// The color image should have been encoded without chroma subsampling AKA YUV444 (`Cs444` in `rav1e`)
-/// AV1 handles full-res color so effortlessly, you should never need chroma subsampling ever again.
-///
-/// Optional `alpha_av1_data` is a monochrome image (`rav1e` calls it "YUV400"/`Cs400`) representing transparency.
-/// Alpha adds a lot of header bloat, so don't specify it unless it's necessary.
-///
-/// `width`/`height` is image size in pixels. It must of course match the size of encoded image data.
-/// `depth_bits` should be 8, 10 or 12, depending on how the image was encoded.
-///
-/// Color and alpha must have the same dimensions and depth.
-///
-/// Data is written (streamed) to `into_output`.
-pub fn serialize<W: io::Write>(
-    into_output: W,
-    color_av1_data: &[u8],
-    alpha_av1_data: Option<&[u8]>,
-    width: u32,
-    height: u32,
-    depth_bits: u8,
-) -> io::Result<()> {
-    Aviffy::new()
-        .set_width(width)
-        .set_height(height)
-        .set_bit_depth(depth_bits)
-        .write_slice(into_output, color_av1_data, alpha_av1_data)
-}
-
 impl Default for Aviffy {
     fn default() -> Self {
         Self::new()
@@ -129,12 +85,6 @@ impl Aviffy {
     pub fn new() -> Self {
         Self {
             premultiplied_alpha: false,
-            min_seq_profile: 1,
-            chroma_subsampling: (false, false),
-            monochrome: false,
-            width: 0,
-            height: 0,
-            bit_depth: 0,
             level_idx: 31,
             colr: Default::default(),
             exif: None,
@@ -155,14 +105,6 @@ impl Aviffy {
         self
     }
 
-    #[doc(hidden)]
-    pub fn matrix_coefficients(
-        &mut self,
-        matrix_coefficients: constants::MatrixCoefficients,
-    ) -> &mut Self {
-        self.set_matrix_coefficients(matrix_coefficients)
-    }
-
     /// If set, must match the AV1 color payload, and will result in `colr` box added to AVIF.
     /// Defaults to sRGB.
     #[inline]
@@ -174,95 +116,12 @@ impl Aviffy {
         self
     }
 
-    #[doc(hidden)]
-    pub fn transfer_characteristics(
-        &mut self,
-        transfer_characteristics: constants::TransferCharacteristics,
-    ) -> &mut Self {
-        self.set_transfer_characteristics(transfer_characteristics)
-    }
-
     /// If set, must match the AV1 color payload, and will result in `colr` box added to AVIF.
     /// Defaults to sRGB/Rec.709.
     #[inline]
     pub fn set_color_primaries(&mut self, color_primaries: constants::ColorPrimaries) -> &mut Self {
         self.colr.color_primaries = color_primaries;
         self
-    }
-
-    #[doc(hidden)]
-    pub fn color_primaries(&mut self, color_primaries: constants::ColorPrimaries) -> &mut Self {
-        self.set_color_primaries(color_primaries)
-    }
-
-    /// If set, must match the AV1 color payload, and will result in `colr` box added to AVIF.
-    /// Defaults to full.
-    #[inline]
-    pub fn set_full_color_range(&mut self, full_range: bool) -> &mut Self {
-        self.colr.full_range_flag = full_range;
-        self
-    }
-
-    #[doc(hidden)]
-    pub fn full_color_range(&mut self, full_range: bool) -> &mut Self {
-        self.set_full_color_range(full_range)
-    }
-
-    /// Makes an AVIF file given encoded AV1 data (create the data with [`rav1e`](https://lib.rs/rav1e))
-    ///
-    /// `color_av1_data` is already-encoded AV1 image data for the color channels (YUV, RGB, etc.).
-    /// The color image should have been encoded without chroma subsampling AKA YUV444 (`Cs444` in `rav1e`)
-    /// AV1 handles full-res color so effortlessly, you should never need chroma subsampling ever again.
-    ///
-    /// Optional `alpha_av1_data` is a monochrome image (`rav1e` calls it "YUV400"/`Cs400`) representing transparency.
-    /// Alpha adds a lot of header bloat, so don't specify it unless it's necessary.
-    ///
-    /// `width`/`height` is image size in pixels. It must of course match the size of encoded image data.
-    /// `depth_bits` should be 8, 10 or 12, depending on how the image has been encoded in AV1.
-    ///
-    /// Color and alpha must have the same dimensions and depth.
-    ///
-    /// Data is written (streamed) to `into_output`.
-    #[inline]
-    pub fn write<W: io::Write>(
-        &self,
-        into_output: W,
-        color_av1_data: &[u8],
-        alpha_av1_data: Option<&[u8]>,
-        width: u32,
-        height: u32,
-        depth_bits: u8,
-    ) -> io::Result<()> {
-        let alpha = alpha_av1_data.as_ref().map(std::slice::from_ref);
-        self.make_boxes(
-            std::slice::from_ref(&color_av1_data),
-            alpha,
-            None,
-            width,
-            height,
-            depth_bits,
-        )?
-        .write(into_output)
-    }
-
-    /// See [`Self::write`]
-    #[inline]
-    pub fn write_slice<W: io::Write>(
-        &self,
-        into_output: W,
-        color_av1_data: &[u8],
-        alpha_av1_data: Option<&[u8]>,
-    ) -> io::Result<()> {
-        let alpha = alpha_av1_data.as_ref().map(std::slice::from_ref);
-        self.make_boxes(
-            std::slice::from_ref(&color_av1_data),
-            alpha,
-            None,
-            self.width,
-            self.height,
-            self.bit_depth,
-        )?
-        .write(into_output)
     }
 
     /// Image data for [`AvifFile`]: one AV1 item, or a `grid` of them.
@@ -315,16 +174,15 @@ impl Aviffy {
 
         // This is redundant, but Chrome wants it, and checks that it matches :(
         let av1c_color_prop = push(IpcoProp::Av1C(Av1CBox {
-            seq_profile: self
-                .min_seq_profile
-                .max(if color_depth_bits >= 12 { 2 } else { 0 }),
+            // 4:4:4 needs High profile, 12 bits Professional.
+            seq_profile: if color_depth_bits >= 12 { 2 } else { 1 },
             seq_level_idx_0: self.level_idx,
             seq_tier_0: false,
             high_bitdepth: color_depth_bits >= 10,
             twelve_bit: color_depth_bits >= 12,
-            monochrome: self.monochrome,
-            chroma_subsampling_x: self.chroma_subsampling.0,
-            chroma_subsampling_y: self.chroma_subsampling.1,
+            monochrome: false,
+            chroma_subsampling_x: false,
+            chroma_subsampling_y: false,
             chroma_sample_position: 0,
         }))?;
 
@@ -652,24 +510,6 @@ impl Aviffy {
         Ok(out)
     }
 
-    /// `(false, false)` is 4:4:4
-    /// `(true, true)` is 4:2:0
-    ///
-    /// `chroma_sample_position` is always 0. Don't use chroma subsampling with AVIF.
-    #[inline]
-    pub fn set_chroma_subsampling(&mut self, subsampled_xy: (bool, bool)) -> &mut Self {
-        self.chroma_subsampling = subsampled_xy;
-        self
-    }
-
-    /// Set whether the image is monochrome (grayscale).
-    /// This is used to set the `monochrome` flag in the AV1 sequence header.
-    #[inline]
-    pub fn set_monochrome(&mut self, monochrome: bool) -> &mut Self {
-        self.monochrome = monochrome;
-        self
-    }
-
     /// Set exif metadata to be included in the AVIF file as a separate item.
     /// Empty data means no Exif item.
     #[inline]
@@ -701,34 +541,6 @@ impl Aviffy {
         self
     }
 
-    /// Sets minimum required
-    ///
-    /// Higher bit depth may increase this
-    #[inline]
-    pub fn set_seq_profile(&mut self, seq_profile: u8) -> &mut Self {
-        self.min_seq_profile = seq_profile;
-        self
-    }
-
-    #[inline]
-    pub fn set_width(&mut self, width: u32) -> &mut Self {
-        self.width = width;
-        self
-    }
-
-    #[inline]
-    pub fn set_height(&mut self, height: u32) -> &mut Self {
-        self.height = height;
-        self
-    }
-
-    /// 8, 10 or 12.
-    #[inline]
-    pub fn set_bit_depth(&mut self, bit_depth: u8) -> &mut Self {
-        self.bit_depth = bit_depth;
-        self
-    }
-
     /// Set whether image's colorspace uses premultiplied alpha, i.e. RGB channels were multiplied by their alpha value,
     /// so that transparent areas are all black. Image decoders will be instructed to undo the premultiplication.
     ///
@@ -746,11 +558,6 @@ impl Aviffy {
         self.premultiplied_alpha = is_premultiplied;
         self
     }
-
-    #[doc(hidden)]
-    pub fn premultiplied_alpha(&mut self, is_premultiplied: bool) -> &mut Self {
-        self.set_premultiplied_alpha(is_premultiplied)
-    }
 }
 
 #[inline(always)]
@@ -759,17 +566,4 @@ fn from_array<const L1: usize, const L2: usize, T: Copy>(array: [T; L1]) -> Arra
     let mut tmp = ArrayVec::new_const();
     let _ = tmp.try_extend_from_slice(&array);
     tmp
-}
-
-/// See [`serialize`] for description. This one makes a `Vec` instead of using `io::Write`.
-#[must_use]
-#[track_caller]
-pub fn serialize_to_vec(
-    color_av1_data: &[u8],
-    alpha_av1_data: Option<&[u8]>,
-    width: u32,
-    height: u32,
-    depth_bits: u8,
-) -> Vec<u8> {
-    Aviffy::new().to_vec(color_av1_data, alpha_av1_data, width, height, depth_bits)
 }

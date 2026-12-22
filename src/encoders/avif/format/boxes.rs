@@ -1,7 +1,6 @@
 use super::constants::{ColorPrimaries, MatrixCoefficients, TransferCharacteristics};
-use super::writer::{Writer, WriterBackend, IO};
+use super::writer::{Writer, WriterBackend};
 use arrayvec::ArrayVec;
-use std::io::Write;
 use std::num::NonZeroU32;
 use std::{fmt, io};
 
@@ -83,17 +82,6 @@ impl AvifFile<'_> {
         let written = out.len() - initial;
         debug_assert_eq!(expected_file_size, written);
         Ok(())
-    }
-
-    pub fn write<W: Write>(&mut self, mut out: W) -> io::Result<()> {
-        let mut tmp = Vec::new();
-
-        self.write_header(&mut tmp)?;
-        out.write_all(&tmp)?;
-        drop(tmp);
-
-        self.mdat
-            .write(&mut Writer::new(&mut IO(out)), &self.meta.iloc)
     }
 }
 
@@ -490,23 +478,6 @@ impl MpegBox for IrefBox {
         for entry in &self.entries {
             entry.write(&mut b)?;
         }
-        Ok(())
-    }
-}
-
-/// Auxiliary item (alpha or depth map)
-#[derive(Debug, Copy, Clone)]
-#[allow(unused)]
-pub struct AuxlBox {}
-
-impl MpegBox for AuxlBox {
-    #[inline(always)]
-    fn len(&self) -> usize {
-        FULL_BOX_SIZE
-    }
-
-    fn write<B: WriterBackend>(&self, w: &mut Writer<B>) -> Result<(), B::Error> {
-        w.full_box(self.len(), *b"auxl", 0)?;
         Ok(())
     }
 }

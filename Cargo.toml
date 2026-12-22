@@ -2,7 +2,7 @@
 name = "avif-converter"
 description = "AVIF Toolkit — convert, inspect and watch images in the AVIF format"
 authors = ["Ferrah Aiko <ferrahwolfeh@proton.me>"]
-license = "MIT"
+license = "GPL-3.0-only"
 version = "2.0.0"
 edition = "2021"
 readme = ""

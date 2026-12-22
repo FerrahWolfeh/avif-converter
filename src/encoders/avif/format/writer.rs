@@ -1,5 +1,4 @@
 use std::convert::TryFrom;
-use std::io;
 
 pub struct Oom;
 
@@ -29,22 +28,6 @@ impl WriterBackend for Vec<u8> {
         } else {
             Err(Oom)
         }
-    }
-}
-
-pub struct IO<W>(pub W);
-
-impl<W: io::Write> WriterBackend for IO<W> {
-    type Error = io::Error;
-
-    #[inline]
-    fn reserve(&mut self, _size: usize) -> io::Result<()> {
-        Ok(())
-    }
-
-    #[inline(always)]
-    fn extend_from_slice_in_capacity(&mut self, data: &[u8]) -> io::Result<()> {
-        self.0.write_all(data)
     }
 }
 
