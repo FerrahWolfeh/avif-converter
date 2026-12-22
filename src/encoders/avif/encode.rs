@@ -323,6 +323,8 @@ pub struct Encoder {
     exif: Vec<u8>,
     /// XMP packet
     xmp: Vec<u8>,
+    /// ICC profile
+    icc: Vec<u8>,
     grid: GridMode,
     progress: Option<Arc<EncodeProgress>>,
     preview: Option<Arc<dyn Preview>>,
@@ -347,6 +349,7 @@ impl Encoder {
             bit_depth: 10,
             exif: vec![],
             xmp: vec![],
+            icc: vec![],
             grid: GridMode::default(),
             progress: None,
             preview: None,
@@ -435,6 +438,13 @@ impl Encoder {
     #[must_use]
     pub fn with_xmp_data(mut self, xmp: Vec<u8>) -> Self {
         self.xmp = xmp;
+        self
+    }
+
+    /// Embeds the ICC profile the pixels are in. Without one they are sRGB.
+    #[must_use]
+    pub fn with_icc_profile(mut self, icc: Vec<u8>) -> Self {
+        self.icc = icc;
         self
     }
 }
@@ -532,9 +542,19 @@ impl Encoder {
         color: impl Fn(usize, usize) -> [P; 3] + Sync,
         alpha: Option<impl Fn(usize, usize) -> P + Sync>,
     ) -> Result<EncodedImage> {
+        // With an ICC profile, that says the colours; only the matrix counts.
+        let has_icc = !self.icc.is_empty();
         let color_description = Some(ColorDescription {
-            transfer_characteristics: TransferCharacteristics::SRGB,
-            color_primaries: ColorPrimaries::BT709, // sRGB-compatible
+            transfer_characteristics: if has_icc {
+                TransferCharacteristics::Unspecified
+            } else {
+                TransferCharacteristics::SRGB
+            },
+            color_primaries: if has_icc {
+                ColorPrimaries::Unspecified
+            } else {
+                ColorPrimaries::BT709 // sRGB-compatible
+            },
             matrix_coefficients: MatrixCoefficients::BT601,
         });
 
@@ -650,8 +670,17 @@ impl Encoder {
         aviffy
             .matrix_coefficients(constants::MatrixCoefficients::Bt601)
             .premultiplied_alpha(false)
-            .set_color_primaries(constants::ColorPrimaries::Bt709)
-            .set_transfer_characteristics(constants::TransferCharacteristics::Srgb)
+            .set_color_primaries(if has_icc {
+                constants::ColorPrimaries::Unspecified
+            } else {
+                constants::ColorPrimaries::Bt709
+            })
+            .set_transfer_characteristics(if has_icc {
+                constants::TransferCharacteristics::Unspecified
+            } else {
+                constants::TransferCharacteristics::Srgb
+            })
+            .set_icc(self.icc.clone())
             .set_level(level.0)
             .set_exif(self.exif.clone())
             .set_xmp(self.xmp.clone());

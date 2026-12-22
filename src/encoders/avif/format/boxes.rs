@@ -276,6 +276,7 @@ pub enum IpcoProp {
     Ispe(IspeBox),
     AuxC(AuxCBox),
     Colr(ColrBox),
+    Icc(IccBox),
 }
 
 impl IpcoProp {
@@ -286,6 +287,7 @@ impl IpcoProp {
             Self::Ispe(p) => p.len(),
             Self::AuxC(p) => p.len(),
             Self::Colr(p) => p.len(),
+            Self::Icc(p) => p.len(),
         }
     }
 
@@ -296,6 +298,7 @@ impl IpcoProp {
             Self::Ispe(p) => p.write(w),
             Self::AuxC(p) => p.write(w),
             Self::Colr(p) => p.write(w),
+            Self::Icc(p) => p.write(w),
         }
     }
 }
@@ -543,6 +546,26 @@ impl MpegBox for ColrBox {
         b.u8(if self.full_range_flag { 1 << 7 } else { 0 })
     }
 }
+
+/// ColourInformationBox holding an ICC profile (`prof`).
+#[derive(Debug, Clone)]
+pub struct IccBox {
+    pub icc: Vec<u8>,
+}
+
+impl MpegBox for IccBox {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        BASIC_BOX_SIZE + 4 + self.icc.len()
+    }
+
+    fn write<B: WriterBackend>(&self, w: &mut Writer<B>) -> Result<(), B::Error> {
+        let mut b = w.basic_box(self.len(), *b"colr")?;
+        b.push(b"prof")?;
+        b.push(&self.icc)
+    }
+}
+
 #[derive(Debug, Copy, Clone)]
 pub struct Av1CBox {
     pub seq_profile: u8,

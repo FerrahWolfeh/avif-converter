@@ -34,6 +34,7 @@ pub struct Aviffy {
     level_idx: u8,
     exif: Option<Vec<u8>>,
     xmp: Option<Vec<u8>>,
+    icc: Option<Vec<u8>>,
 }
 
 /// How an image is split into equally sized, separately coded tiles (an
@@ -138,6 +139,7 @@ impl Aviffy {
             colr: Default::default(),
             exif: None,
             xmp: None,
+            icc: None,
         }
     }
 
@@ -334,6 +336,12 @@ impl Aviffy {
 
         // Redundant info, already in AV1
         let colr_color_prop = push(IpcoProp::Colr(self.colr))?;
+        // An item may have both: ICC for the colours, nclx for the matrix.
+        let icc_prop = match &self.icc {
+            Some(icc) => Some(push(IpcoProp::Icc(IccBox { icc: icc.clone() }))?),
+            None => None,
+        };
+        let color_props = |props: &[u8]| props.iter().copied().chain(icc_prop).collect();
 
         let av1_item = |id, hidden| InfeBox {
             id,
@@ -348,7 +356,7 @@ impl Aviffy {
                 image_items.push(av1_item(color_image_id, false));
                 ipma_entries.push(IpmaEntry {
                     item_id: color_image_id,
-                    prop_ids: from_array([
+                    prop_ids: color_props(&[
                         ispe_prop,
                         av1c_color_prop | ESSENTIAL_BIT,
                         pixi_3,
@@ -366,7 +374,7 @@ impl Aviffy {
                 });
                 ipma_entries.push(IpmaEntry {
                     item_id: color_image_id,
-                    prop_ids: from_array([ispe_prop, pixi_3, colr_color_prop]),
+                    prop_ids: color_props(&[ispe_prop, pixi_3, colr_color_prop]),
                 });
                 iloc_items.push(IlocItem {
                     id: color_image_id,
@@ -376,7 +384,7 @@ impl Aviffy {
                     image_items.push(av1_item(id, true));
                     ipma_entries.push(IpmaEntry {
                         item_id: id,
-                        prop_ids: from_array([
+                        prop_ids: color_props(&[
                             tile_ispe_prop,
                             av1c_color_prop | ESSENTIAL_BIT,
                             pixi_3,
@@ -675,6 +683,13 @@ impl Aviffy {
     #[inline]
     pub fn set_xmp(&mut self, xmp: Vec<u8>) -> &mut Self {
         self.xmp = (!xmp.is_empty()).then_some(xmp);
+        self
+    }
+
+    /// Set the ICC profile of the colour image. Empty data means none.
+    #[inline]
+    pub fn set_icc(&mut self, icc: Vec<u8>) -> &mut Self {
+        self.icc = (!icc.is_empty()).then_some(icc);
         self
     }
 

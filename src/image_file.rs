@@ -1,18 +1,18 @@
 use crate::encoders::avif::encode::Encoder;
 use color_eyre::eyre::{bail, Result};
-use image::{imageops::overlay, DynamicImage, ImageBuffer, ImageFormat, ImageReader as Reader};
+use image::{imageops::overlay, DynamicImage, ImageBuffer, ImageFormat, ImageReader};
 use imgref::Img;
 use log::debug;
 use rgb::FromSlice;
 use std::{
     borrow::Cow,
-    fs::{self, File},
-    io::{BufReader, Cursor, Read, Seek},
+    fs,
+    io::Cursor,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::{exif::metadata_from_png, name_fun::Name};
+use crate::{exif::SourceMetadata, name_fun::Name};
 
 #[derive(Debug, Clone)]
 pub struct FileMetadata {
@@ -28,6 +28,7 @@ pub struct ImageFile {
     pub metadata: FileMetadata,
     pub exif_data: Vec<u8>,
     pub xmp_data: Vec<u8>,
+    pub icc_profile: Vec<u8>,
     pub format: ImageFormat,
     pub bitmap: DynamicImage,
     pub encoded_data: Vec<u8>,
@@ -64,6 +65,7 @@ impl ImageFile {
             },
             exif_data: vec![],
             xmp_data: vec![],
+            icc_profile: vec![],
             bitmap: DynamicImage::new_rgba8(0, 0),
             encoded_data: vec![],
             height: 0,
@@ -72,30 +74,24 @@ impl ImageFile {
         })
     }
 
-    fn load_image_data_from_reader<R: Read + Seek>(
-        &mut self,
-        mut reader: R,
-        format: ImageFormat,
-        remove_alpha: bool,
-    ) -> Result<()> {
-        let mut raw_image = if format == ImageFormat::Png {
-            let mut buffer = Vec::new();
-            reader.read_to_end(&mut buffer)?;
-
-            let png_reader = png::Decoder::new(Cursor::new(&buffer)).read_info()?;
-            let metadata = metadata_from_png(png_reader.info())?;
+    /// Decodes the file, upright, and reads the metadata to carry over.
+    pub fn load_image_data(&mut self, remove_alpha: bool) -> Result<()> {
+        let data = fs::read(&self.metadata.path)?;
+        let format = ImageFormat::from_extension(&self.metadata.extension).unwrap();
+        let mut raw_image = if format == ImageFormat::Avif {
+            crate::decoder::decode_avif(&data)?
+        } else {
+            let mut decoder =
+                ImageReader::with_format(Cursor::new(&data), format).into_decoder()?;
+            let metadata = SourceMetadata::read(&mut decoder, &data, format)?;
             self.exif_data = metadata.exif;
             self.xmp_data = metadata.xmp;
-            drop(png_reader);
-
-            Reader::with_format(Cursor::new(buffer), ImageFormat::Png).decode()?
-        } else if format == ImageFormat::Avif {
-            let mut buffer = Vec::new();
-            reader.read_to_end(&mut buffer)?;
-            crate::decoder::decode_avif(&buffer)?
-        } else {
-            Reader::with_format(BufReader::new(reader), format).decode()?
+            self.icc_profile = metadata.icc;
+            let mut image = DynamicImage::from_decoder(decoder)?;
+            image.apply_orientation(metadata.orientation);
+            image
         };
+        drop(data);
 
         let (width, height) = (raw_image.width(), raw_image.height());
 
@@ -124,18 +120,12 @@ impl ImageFile {
         Ok(())
     }
 
-    pub fn load_image_data(&mut self, remove_alpha: bool) -> Result<()> {
-        let image_file = File::open(&self.metadata.path)?;
-        let img_reader = BufReader::new(image_file);
-        let format = ImageFormat::from_extension(&self.metadata.extension).unwrap();
-        self.load_image_data_from_reader(img_reader, format, remove_alpha)
-    }
-
     pub fn is_loaded(&self) -> bool {
         !self.bitmap.as_bytes().is_empty()
     }
 
-    /// Encodes the image with `encoder`, adding this file's Exif and XMP.
+    /// Encodes the image with `encoder`, adding this file's Exif, XMP and
+    /// ICC profile.
     pub fn convert_to_avif_stored(&mut self, encoder: Encoder, remove_alpha: bool) -> Result<u64> {
         if !self.is_loaded() {
             self.load_image_data(remove_alpha)?;
@@ -145,7 +135,8 @@ impl ImageFile {
 
         let encoder = encoder
             .with_exif_data(self.exif_data.clone())
-            .with_xmp_data(self.xmp_data.clone());
+            .with_xmp_data(self.xmp_data.clone())
+            .with_icc_profile(self.icc_profile.clone());
         let (w, h) = (self.width as usize, self.height as usize);
 
         let transparent_rgba = if self.bitmap.color().has_alpha() {
