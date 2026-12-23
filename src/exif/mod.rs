@@ -140,6 +140,22 @@ fn comfy_metadata(texts: &[TEXtChunk]) -> Option<comfy::Metadata> {
     (prompt.is_some() || workflow.is_some()).then(|| comfy::metadata(prompt, workflow, None, None))
 }
 
+/// ComfyUI's JSON in an Exif, by its prefix (`prompt:` or `workflow:`). Like
+/// the ComfyUI frontend: any text tag of IFD0 that starts with it.
+pub fn comfy_json(exif: &::exif::Exif, prefix: &str) -> Option<String> {
+    exif.fields()
+        .filter(|f| f.ifd_num == ::exif::In::PRIMARY)
+        .find_map(|f| match &f.value {
+            ::exif::Value::Ascii(v) => {
+                let text = String::from_utf8_lossy(v.first()?);
+                let head = text.get(..prefix.len())?;
+                head.eq_ignore_ascii_case(prefix)
+                    .then(|| text[prefix.len()..].trim().to_owned())
+            }
+            _ => None,
+        })
+}
+
 /// Any other text goes in UserComment.
 fn create_exif_from_png_chunks(text_chunks: &[TEXtChunk]) -> Result<Option<Vec<u8>>> {
     if text_chunks.is_empty() {

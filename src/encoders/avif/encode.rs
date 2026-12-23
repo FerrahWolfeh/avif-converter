@@ -52,6 +52,12 @@ impl GridMode {
     /// Tile size `Auto` aims for.
     const AUTO_TILE: u32 = 2048;
 
+    /// Whether an image this big should be a grid, for phones to open it.
+    #[must_use]
+    pub fn needs_grid(width: usize, height: usize) -> bool {
+        Self::Auto.layout(width, height).is_some()
+    }
+
     /// The tile layout for an image, or `None` for a single AV1 image.
     fn layout(self, width: usize, height: usize) -> Option<GridLayout> {
         let max_tile = match self {

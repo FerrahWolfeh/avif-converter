@@ -69,10 +69,15 @@ A preset takes `quality`, `speed`, `bit-depth`, `grid`, `name-type`,
 | Command | |
 | --- | --- |
 | `compare ORIGINAL AVIF` | Compare the two in a window |
+| `inspect FILE...` | Show how an AVIF is coded, its metadata and its ComfyUI settings |
 | `watch DIR` | Convert new images as they appear |
 | `retag PATH...` | Give AVIFs of older ComfyUI images current metadata, without re-encoding |
 | `completions SHELL` | Print a completion script |
 | `manpages DIR` | Write the manual pages |
+
+`inspect --extract workflow image.avif > workflow.json` takes the workflow out
+of a ComfyUI image; `prompt`, `exif`, `xmp` and `icc` work too. `--boxes` shows
+the container's structure and `--json` is for scripts.
 
 In the window, keys 1 to 4 pick the slider, flip, difference and error map;
 Space flips, F fits. The error map colours each place by the score the image

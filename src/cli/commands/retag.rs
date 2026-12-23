@@ -7,6 +7,7 @@ use color_eyre::eyre::{bail, eyre, Result};
 use exif::{Context, In, Tag, Value};
 use walkdir::WalkDir;
 
+use crate::exif::comfy_json;
 use crate::isobmff::{self, rewrite};
 use crate::utils::write_atomic;
 
@@ -143,21 +144,7 @@ fn retagged(data: &[u8], name: &str) -> Result<Result<(Vec<u8>, String), &'stati
             _ => None,
         })
     };
-    // Like the ComfyUI frontend: any text tag that starts with the name.
-    let json = |prefix: &str| {
-        exif.fields()
-            .filter(|f| f.ifd_num == In::PRIMARY)
-            .find_map(|f| match &f.value {
-                Value::Ascii(v) => {
-                    let text = String::from_utf8_lossy(v.first()?);
-                    let head = text.get(..prefix.len())?;
-                    head.eq_ignore_ascii_case(prefix)
-                        .then(|| text[prefix.len()..].trim().to_owned())
-                }
-                _ => None,
-            })
-    };
-    let (prompt, workflow) = (json("prompt:"), json("workflow:"));
+    let (prompt, workflow) = (comfy_json(&exif, "prompt:"), comfy_json(&exif, "workflow:"));
     if prompt.is_none() && workflow.is_none() {
         return Ok(Err("not from ComfyUI"));
     }

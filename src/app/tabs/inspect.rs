@@ -10,7 +10,7 @@ use ratatui::{
 };
 
 use crate::app::{App, FlatNode};
-use crate::isobmff::{BoxDetail, ImageProps};
+use crate::isobmff::{fourcc_str, BoxDetail, ImageProps};
 
 // ─── Entry ────────────────────────────────────────────────────────────────────
 
@@ -131,7 +131,7 @@ fn build_tree_row(node: &FlatNode, is_cursor: bool) -> Row<'static> {
         .to_owned();
     let label = format!("{indent}{icon}{name}");
 
-    let summary = box_summary(node);
+    let summary = node.detail.summary();
 
     let (label_style, size_style) = if is_cursor {
         (
@@ -165,59 +165,6 @@ fn build_tree_row(node: &FlatNode, is_cursor: bool) -> Row<'static> {
     let size_cell = Cell::from(size_str).style(size_style);
 
     Row::new(vec![label_cell, size_cell])
-}
-
-fn box_summary(node: &FlatNode) -> String {
-    match &node.detail {
-        BoxDetail::Ftyp { major_brand, .. } => {
-            format!(
-                "brand={}",
-                std::str::from_utf8(major_brand).unwrap_or("????")
-            )
-        }
-        BoxDetail::Ispe { width, height } => format!("{width}×{height}"),
-        BoxDetail::Av1C {
-            seq_profile,
-            high_bitdepth,
-            twelve_bit,
-            ..
-        } => {
-            let bits = if *twelve_bit {
-                12
-            } else if *high_bitdepth {
-                10
-            } else {
-                8
-            };
-            format!("profile={seq_profile} {bits}-bit")
-        }
-        BoxDetail::Colr {
-            primaries,
-            transfer,
-            ..
-        } => {
-            format!("nclx p={primaries} t={transfer}")
-        }
-        BoxDetail::Pixi { depth, channels } => format!("{channels}ch {depth}bit"),
-        BoxDetail::Icc { profile } => format!("ICC {} bytes", profile.len()),
-        BoxDetail::Irot { turns } => format!("{}° anticlockwise", u32::from(*turns) * 90),
-        BoxDetail::Imir { axis: 0 } => "top ↔ bottom".to_owned(),
-        BoxDetail::Imir { .. } => "left ↔ right".to_owned(),
-        BoxDetail::Infe { id, item_type, .. } => {
-            let t = std::str::from_utf8(item_type).unwrap_or("????");
-            format!("id={id} type={t}")
-        }
-        BoxDetail::Pitm { primary_id } => format!("item={primary_id}"),
-        BoxDetail::Iloc { items } => format!("{} item(s)", items.len()),
-        BoxDetail::Ipma { entries } => format!("{} item(s)", entries.len()),
-        BoxDetail::Iref { refs } => refs
-            .iter()
-            .map(|r| format!("{} {}→{:?}", fourcc_str(&r.kind), r.from, r.to))
-            .collect::<Vec<_>>()
-            .join(" "),
-        BoxDetail::AuxC { urn } => urn.rsplit(':').next().unwrap_or_default().to_owned(),
-        BoxDetail::Unknown => String::new(),
-    }
 }
 
 // ─── Detail panel ─────────────────────────────────────────────────────────────
@@ -464,10 +411,6 @@ fn draw_exif_panel(f: &mut Frame, area: Rect, tags: &[(String, String)]) {
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
-
-fn fourcc_str(f: &[u8; 4]) -> &str {
-    std::str::from_utf8(f).unwrap_or("????")
-}
 
 fn push_item_line(lines: &mut Vec<Line<'static>>, id: u32, text: String) {
     lines.push(Line::from(vec![

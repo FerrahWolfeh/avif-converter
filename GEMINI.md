@@ -31,7 +31,7 @@ src/
 │   ├── mod.rs        # Shared args & `EncodeArgs`
 │   ├── convert.rs    # Default conversion flow (no subcommand)
 │   ├── presets.rs    # `--preset`
-│   └── commands/     # `watch`, `retag`, `compare`, `completions` and `manpages`
+│   └── commands/     # `watch`, `inspect`, `retag`, `compare`, `completions` and `manpages`
 ├── comfy/            # ComfyUI prompt graph extraction, TIFF/Exif and XMP writers
 ├── core/             # Conversion pipeline, output planning and `LivePreview`
 ├── encoders/         # AVIF encoder (rav1e backend, alpha bleeding, ISOBMFF muxer, thumbnails)

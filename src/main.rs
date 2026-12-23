@@ -47,6 +47,7 @@ fn main() -> ExitCode {
 fn run(args: Args) -> Result<()> {
     match args.command {
         Some(Commands::Watch(watch)) => watch.run()?,
+        Some(Commands::Inspect(inspect)) => inspect.run()?,
         Some(Commands::Retag(retag)) => retag.run()?,
         Some(Commands::Completions(completions)) => completions.run()?,
         Some(Commands::Manpages(manpages)) => manpages.run()?,

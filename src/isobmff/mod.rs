@@ -91,6 +91,66 @@ pub enum BoxDetail {
     Unknown,
 }
 
+impl BoxDetail {
+    /// The box's content in a few words; empty for boxes not parsed.
+    pub fn summary(&self) -> String {
+        match self {
+            BoxDetail::Ftyp { major_brand, .. } => {
+                format!(
+                    "brand={}",
+                    std::str::from_utf8(major_brand).unwrap_or("????")
+                )
+            }
+            BoxDetail::Ispe { width, height } => format!("{width}×{height}"),
+            BoxDetail::Av1C {
+                seq_profile,
+                high_bitdepth,
+                twelve_bit,
+                ..
+            } => {
+                let bits = if *twelve_bit {
+                    12
+                } else if *high_bitdepth {
+                    10
+                } else {
+                    8
+                };
+                format!("profile={seq_profile} {bits}-bit")
+            }
+            BoxDetail::Colr {
+                primaries,
+                transfer,
+                ..
+            } => {
+                format!("nclx p={primaries} t={transfer}")
+            }
+            BoxDetail::Pixi { depth, channels } => format!("{channels}ch {depth}bit"),
+            BoxDetail::Icc { profile } => format!("ICC {} bytes", profile.len()),
+            BoxDetail::Irot { turns } => format!("{}° anticlockwise", u32::from(*turns) * 90),
+            BoxDetail::Imir { axis: 0 } => "top ↔ bottom".to_owned(),
+            BoxDetail::Imir { .. } => "left ↔ right".to_owned(),
+            BoxDetail::Infe { id, item_type, .. } => {
+                let t = std::str::from_utf8(item_type).unwrap_or("????");
+                format!("id={id} type={t}")
+            }
+            BoxDetail::Pitm { primary_id } => format!("item={primary_id}"),
+            BoxDetail::Iloc { items } => format!("{} item(s)", items.len()),
+            BoxDetail::Ipma { entries } => format!("{} item(s)", entries.len()),
+            BoxDetail::Iref { refs } => refs
+                .iter()
+                .map(|r| format!("{} {}→{:?}", fourcc_str(&r.kind), r.from, r.to))
+                .collect::<Vec<_>>()
+                .join(" "),
+            BoxDetail::AuxC { urn } => urn.rsplit(':').next().unwrap_or_default().to_owned(),
+            BoxDetail::Unknown => String::new(),
+        }
+    }
+}
+
+pub fn fourcc_str(f: &[u8; 4]) -> &str {
+    std::str::from_utf8(f).unwrap_or("????")
+}
+
 #[derive(Debug, Clone)]
 pub struct IlocItem {
     pub item_id: u32,
@@ -130,6 +190,11 @@ pub struct ImageProps {
     pub width: u32,
     pub height: u32,
     pub bit_depth: Option<u8>,
+    /// AV1 profile and `seq_level_idx`.
+    pub profile: Option<u8>,
+    pub level: Option<u8>,
+    /// Of a `grid`'s tiles.
+    pub tile_size: Option<(u32, u32)>,
     pub monochrome: bool,
     /// Chroma subsampling from `av1C`; `None` if there was no `av1C`.
     pub subsampling_xy: Option<(bool, bool)>,
@@ -256,6 +321,9 @@ pub fn parse_bytes(data: &[u8]) -> Result<ParsedAvif, String> {
                 if let Some(&tile) = items.tiles_of(primary).and_then(|t| t.first()) {
                     let tile = items.props_of(tile);
                     props.bit_depth = tile.bit_depth;
+                    props.profile = tile.profile;
+                    props.level = tile.level;
+                    props.tile_size = Some((tile.width, tile.height));
                     props.monochrome = tile.monochrome;
                     props.subsampling_xy = tile.subsampling_xy;
                 }
@@ -728,18 +796,21 @@ impl<'a> MetaItems<'a> {
                     props.height = height;
                 }
                 BoxDetail::Av1C {
+                    seq_profile,
+                    seq_level,
                     high_bitdepth,
                     twelve_bit,
                     monochrome,
                     sub_x,
                     sub_y,
-                    ..
                 } => {
                     props.bit_depth = Some(match (twelve_bit, high_bitdepth) {
                         (true, _) => 12,
                         (false, true) => 10,
                         _ => 8,
                     });
+                    props.profile = Some(seq_profile);
+                    props.level = Some(seq_level);
                     props.monochrome = monochrome;
                     props.subsampling_xy = Some((sub_x, sub_y));
                 }
