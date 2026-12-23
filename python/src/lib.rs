@@ -155,10 +155,11 @@ fn encode<'py>(
         }
         _ => (run(), None),
     });
-    let encoded = encoded.map_err(|e| PyRuntimeError::new_err(format!("{e:#}")))?;
+    // First: it cancels the encode, whose own error would hide it.
     if let Some(e) = callback_error {
         return Err(e);
     }
+    let encoded = encoded.map_err(|e| PyRuntimeError::new_err(format!("{e:#}")))?;
     Ok(PyBytes::new(py, &encoded.avif_file))
 }
 

@@ -1194,6 +1194,43 @@ mod tests {
         assert!(err.contains("cancelled"), "{err}");
     }
 
+    /// Cancelling once the frame is being coded, at whatever point, gives an
+    /// error and no panic.
+    #[test]
+    fn cancelling_midway_is_an_error() {
+        let (w, h) = (640usize, 640usize);
+        let mut seed = 1u32;
+        let rgb: Vec<_> = (0..w * h)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let [r, g, b, _] = seed.to_be_bytes();
+                RGB::new(r, g, b)
+            })
+            .collect();
+        for at in [1, 20, 60, 95] {
+            let progress = Arc::new(EncodeProgress::default());
+            let result = std::thread::scope(|s| {
+                let encode = s.spawn(|| {
+                    Encoder::new()
+                        .with_speed(6)
+                        .with_progress(progress.clone())
+                        .encode_rgb(Img::new(&rgb[..], w, h))
+                });
+                while !encode.is_finished() {
+                    if matches!(progress.stage(), Stage::Superblocks { done, total } if done * 100 >= total * at)
+                    {
+                        progress.cancel();
+                        break;
+                    }
+                    std::hint::spin_loop();
+                }
+                encode.join().expect("the encode panicked")
+            });
+            let err = result.err().expect("the encode finished").to_string();
+            assert!(err.contains("cancelled"), "{err}");
+        }
+    }
+
     #[test]
     fn bitshift_scales_alpha_to_full_range() {
         assert_eq!(bitshift_16_bit(0, 10), 0);

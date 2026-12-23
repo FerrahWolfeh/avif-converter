@@ -2535,6 +2535,9 @@ pub fn encode_frame<T: Pixel>(
     segmentation_optimize(fi, fs);
   }
   let tile_group = encode_tile_group(fi, fs);
+  // avif-converter: a cancelled frame is unfinished, and its header can't
+  // always be written. The caller drops the data.
+  if is_cancelled(fi) { return Vec::new(); }
 
   write_key_frame_obus(&mut packet, fi, obu_extension).unwrap();
 
