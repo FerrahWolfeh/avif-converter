@@ -125,10 +125,11 @@ pub fn run_pipeline(files: Vec<PathBuf>, opts: EncodeOpts, tx: Sender<ConvEvent>
     let workers = cores.min(files.len()).max(1);
     let threads_per_file = (cores / workers).max(1);
     let next = AtomicUsize::new(0);
+    let outputs = super::plan::outputs(&files, &opts);
 
     std::thread::scope(|s| {
         for i in 0..workers {
-            let (files, opts, tx, next) = (&files, &opts, tx.clone(), &next);
+            let (files, outputs, opts, tx, next) = (&files, &outputs, &opts, tx.clone(), &next);
             std::thread::Builder::new()
                 .name(format!("encoder-{i}"))
                 .spawn_scoped(s, move || {
@@ -137,9 +138,17 @@ pub fn run_pipeline(files: Vec<PathBuf>, opts: EncodeOpts, tx: Sender<ConvEvent>
                         if opts.cancel.load(Ordering::Relaxed) {
                             break;
                         }
-                        let Some(path) = files.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(path) = files.get(i) else {
                             break;
                         };
+                        if let Err(error) = &outputs[i] {
+                            let _ = tx.send(ConvEvent::Error {
+                                path: path.clone(),
+                                error: error.clone(),
+                            });
+                            continue;
+                        }
                         let progress = Arc::new(EncodeProgress::default());
                         let preview = opts.preview.then(Arc::<LivePreview>::default);
                         let _ = tx.send(ConvEvent::Begin {

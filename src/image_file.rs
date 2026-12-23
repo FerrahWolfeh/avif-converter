@@ -38,6 +38,17 @@ pub struct ImageFile {
     pub width: u32,
 }
 
+/// Where the AVIF of `source` goes: `output` if it's a file, or `stem`.avif
+/// in that directory, or beside the source.
+pub fn output_path(source: &Path, output: Option<&Path>, stem: &str) -> std::io::Result<PathBuf> {
+    let name = format!("{stem}.avif");
+    Ok(match output {
+        Some(dir) if dir.is_dir() => dir.join(name),
+        Some(file) => file.to_path_buf(),
+        None => source.canonicalize()?.with_file_name(name),
+    })
+}
+
 /// Whether the pixels have more than 8 bits per channel.
 fn is_deep(image: &DynamicImage) -> bool {
     let color = image.color();
@@ -202,16 +213,7 @@ impl ImageFile {
     ) -> Result<PathBuf> {
         let fname = name.generate_name(self);
         let binding = self.metadata.path.canonicalize()?;
-        let fpath = binding.parent().unwrap();
-        let avif_name = fpath.join(format!("{fname}.avif"));
-
-        let target_path = path.clone().map_or(avif_name, |p| {
-            if p.is_dir() {
-                p.join(format!("{fname}.avif"))
-            } else {
-                p
-            }
-        });
+        let target_path = output_path(&self.metadata.path, path.as_deref(), &fname)?;
 
         let same_bytes = || fs::read(&target_path).is_ok_and(|d| d == self.encoded_data);
         if target_path.exists() && !overwrite && !same_bytes() {

@@ -187,6 +187,20 @@ impl EncodeProgress {
         }
     }
 
+    /// Roughly how much is done, 0..=1: superblocks take most of the time.
+    pub fn fraction(&self) -> f32 {
+        match self.stage() {
+            Stage::Loading => 0.,
+            Stage::Scoring | Stage::Saving => 1.,
+            // Keeps still while alpha or the next tile is being set up.
+            _ => {
+                let done = self.frame.superblocks.load(Ordering::Relaxed);
+                let total = self.total.load(Ordering::Relaxed);
+                (done as f32 / total.max(1) as f32).min(1.)
+            }
+        }
+    }
+
     pub fn set_scoring(&self) {
         self.step.store(Self::SCORING, Ordering::Relaxed);
     }

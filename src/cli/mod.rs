@@ -2,12 +2,14 @@ use self::commands::Commands;
 use self::convert::Convert;
 use crate::encoders::avif::encode::GridMode;
 use crate::name_fun::Name;
-use clap::{Parser, ValueEnum};
+use clap::error::ErrorKind;
+use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
 use log::{debug, error};
 use thread_priority::{set_current_thread_priority, ThreadPriority, ThreadPriorityValue};
 
 pub mod commands;
 pub mod convert;
+mod presets;
 
 fn bit_values(s: &str) -> Result<u8, String> {
     const DEPTHS: [u8; 3] = [8, 10, 12];
@@ -41,8 +43,22 @@ pub struct Args {
 }
 
 impl Args {
+    /// The command line, with any `--preset` filled in. Exits on errors.
     pub fn init() -> Self {
-        Self::parse()
+        let matches = Self::command().get_matches();
+        let mut args = Self::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+        let result = match &mut args.command {
+            None => presets::apply(&mut args.convert.encode, &matches),
+            Some(Commands::Watch(watch)) => {
+                let matches = matches.subcommand_matches("watch").unwrap_or(&matches);
+                presets::apply(&mut watch.encode, matches)
+            }
+            Some(_) => Ok(()),
+        };
+        if let Err(e) = result {
+            Self::command().error(ErrorKind::ValueValidation, e).exit();
+        }
+        args
     }
 }
 
@@ -50,6 +66,11 @@ impl Args {
 #[derive(Debug, Clone, clap::Args)]
 #[command(next_help_heading = "Encoding")]
 pub struct EncodeArgs {
+    /// Take options from `[presets.NAME]` in ~/.config/avif-converter/config.toml.
+    /// Options given here win over it.
+    #[clap(long, value_name = "NAME")]
+    pub preset: Option<String>,
+
     /// Image quality, 1–100. Higher is better and bigger.
     #[clap(
         short,

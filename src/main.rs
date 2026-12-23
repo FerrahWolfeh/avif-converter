@@ -48,12 +48,14 @@ fn run(args: Args) -> Result<()> {
     match args.command {
         Some(Commands::Watch(watch)) => watch.run()?,
         Some(Commands::Retag(retag)) => retag.run()?,
+        Some(Commands::Completions(completions)) => completions.run()?,
+        Some(Commands::Manpages(manpages)) => manpages.run()?,
         #[cfg(feature = "viewer")]
         Some(Commands::Compare(compare)) => compare.run()?,
         None => {
             let convert = args.convert;
             convert.check_paths()?;
-            let use_tui = std::io::stdout().is_terminal() && !convert.no_tui;
+            let use_tui = std::io::stdout().is_terminal() && !convert.prints();
             if use_tui && !convert.wants_window() {
                 app::run(convert)?;
             } else {

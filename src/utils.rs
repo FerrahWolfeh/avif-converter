@@ -34,6 +34,7 @@ pub fn parse_files(paths: &[PathBuf], depth: Option<usize>) -> Vec<ImageFile> {
         })
         .collect();
     files.sort_by(|a, b| a.metadata.path.cmp(&b.metadata.path));
+    files.dedup_by(|a, b| a.metadata.path == b.metadata.path);
     files
 }
 

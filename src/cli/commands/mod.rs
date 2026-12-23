@@ -4,6 +4,7 @@ use color_eyre::Result;
 
 #[cfg(feature = "viewer")]
 pub mod compare;
+pub mod generate;
 pub mod retag;
 pub mod watch;
 
@@ -16,6 +17,10 @@ pub enum Commands {
     /// Compare an image with its AVIF in a window
     #[cfg(feature = "viewer")]
     Compare(compare::Compare),
+    /// Print a shell's completion script
+    Completions(generate::Completions),
+    /// Write the manual pages to a directory
+    Manpages(generate::Manpages),
 }
 
 pub trait RunCmd {

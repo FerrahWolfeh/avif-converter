@@ -1,13 +1,19 @@
-use std::path::PathBuf;
-use std::sync::mpsc;
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::Arc;
+use std::time::Duration;
 
 use bytesize::ByteSize;
 use clap::Args;
 use color_eyre::Result;
 use owo_colors::{OwoColorize, Stream, Style};
+use serde_json::json;
 
 use crate::cli::EncodeArgs;
 use crate::core::pipeline::{run_pipeline, ConvEvent, EncodeOpts};
+use crate::core::plan;
+use crate::encoders::avif::encode::EncodeProgress;
 use crate::utils::parse_files;
 
 /// Converting images: the program's arguments when no command is given.
@@ -41,8 +47,17 @@ pub struct Convert {
     /// Open a window that shows the encode as it goes, then compares the
     /// result with the original. One file only; skips the TUI.
     #[cfg(feature = "viewer")]
-    #[clap(long, default_value_t = false)]
+    #[clap(long, default_value_t = false, conflicts_with = "dry_run")]
     pub view: bool,
+
+    /// List what would be converted and where to, without encoding.
+    #[clap(long, default_value_t = false)]
+    pub dry_run: bool,
+
+    /// Print one JSON object per line for each file and one for the whole
+    /// run, instead of text. Skips the TUI.
+    #[clap(long, default_value_t = false, conflicts_with = "quiet")]
+    pub json: bool,
 
     /// Print errors only.
     #[clap(long, default_value_t = false)]
@@ -65,6 +80,11 @@ impl Convert {
             score: self.score,
             ..EncodeOpts::from_args(&self.encode)
         }
+    }
+
+    /// Whether the output is text or JSON rather than the TUI.
+    pub fn prints(&self) -> bool {
+        self.no_tui || self.json || self.dry_run
     }
 
     /// `--view` shows a window instead of the TUI.
@@ -111,20 +131,23 @@ impl Convert {
             .into_iter()
             .map(|f| f.metadata.path.clone())
             .collect();
-        if files.is_empty() {
+        if files.is_empty() && !self.json {
             println!("No image files found.");
             return Ok(());
         }
 
         let opts = self.encode_opts();
         opts.validate(files.len())?;
+        if self.dry_run {
+            return self.print_plan(&files, &opts);
+        }
         #[cfg(feature = "viewer")]
         if self.view && files.len() != 1 {
             color_eyre::eyre::bail!("--view takes one file, not {}", files.len());
         }
 
         let total_files = files.len();
-        if !self.quiet {
+        if !self.quiet && !self.json {
             println!("Converting {total_files} file(s)...");
         }
 
@@ -135,12 +158,82 @@ impl Convert {
 
         let (tx, rx) = mpsc::channel::<ConvEvent>();
         std::thread::spawn(move || run_pipeline(files, opts, tx));
-        let (success, total_orig, total_enc) = report(rx, self.quiet, total_files, |_| {});
+        let (success, total_orig, total_enc) = report(rx, self.style(), total_files, |_| {});
         self.finish(success, total_files, total_orig, total_enc)
     }
 }
 
 impl Convert {
+    fn style(&self) -> Output {
+        match (self.json, self.quiet) {
+            (true, _) => Output::Json,
+            (_, true) => Output::Quiet,
+            _ => Output::Text,
+        }
+    }
+
+    /// `--dry-run`: each source, its size and its output, or why it would
+    /// fail. Only names and what is on disk are checked, not the images.
+    fn print_plan(&self, files: &[PathBuf], opts: &EncodeOpts) -> Result<()> {
+        let mut failures = 0;
+        let mut total = 0;
+        for (file, output) in files.iter().zip(plan::outputs(files, opts)) {
+            let size = file.metadata().map_or(0, |m| m.len());
+            total += size;
+            let output = output.and_then(|o| match o {
+                Some(o) if o.exists() && !opts.overwrite => Err(format!(
+                    "{} already exists (--overwrite writes over it)",
+                    o.display()
+                )),
+                o => Ok(o),
+            });
+            failures += usize::from(output.is_err());
+            if self.json {
+                let (output, error) = match &output {
+                    Ok(o) => (o.as_deref().map(Path::to_string_lossy), None),
+                    Err(e) => (None, Some(e)),
+                };
+                print_json(json!({
+                    "event": "planned",
+                    "source": file.to_string_lossy(),
+                    "output": output,
+                    "original_size": size,
+                    "deletes_source": opts.replace && !opts.benchmark && error.is_none(),
+                    "error": error,
+                }));
+                continue;
+            }
+            let size = size_str(size, Style::new().blue().bold());
+            match output {
+                Err(e) => println!("  {} {}  {size}: {e}", cross_out(), file.display()),
+                Ok(output) => {
+                    let output = match output {
+                        Some(o) => o.display().to_string(),
+                        None if opts.benchmark => "nothing saved".to_owned(),
+                        None => format!("named by its {:?}", opts.name_type).to_lowercase(),
+                    };
+                    println!("  {}  {size}  -> {output}", file.display());
+                }
+            }
+        }
+        if !self.json {
+            println!(
+                "\nDry run: {} file(s), {}; {failures} would fail. q{} s{} {}-bit{}",
+                files.len(),
+                ByteSize::b(total),
+                opts.quality,
+                opts.speed,
+                opts.bit_depth,
+                if opts.replace && !opts.benchmark {
+                    "; originals would be deleted"
+                } else {
+                    ""
+                },
+            );
+        }
+        Ok(())
+    }
+
     /// Encodes one file with the viewer open: live while it encodes, the
     /// comparison once the AVIF is saved. The window runs on this thread;
     /// the terminal report goes on as usual.
@@ -154,11 +247,11 @@ impl Convert {
 
         let (first_tx, first_rx) = mpsc::channel();
         let (next_tx, next_rx) = mpsc::channel();
-        let quiet = self.quiet;
+        let style = self.style();
         let (success, total_orig, total_enc) = std::thread::scope(|s| {
             // The senders move in, so they close when the report ends.
             let reporter = s.spawn(move || {
-                report(rx, quiet, 1, |event| match event {
+                report(rx, style, 1, |event| match event {
                     ConvEvent::Begin {
                         path,
                         preview: Some(preview),
@@ -222,11 +315,89 @@ impl Convert {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Output {
+    Text,
+    Quiet,
+    Json,
+}
+
+/// One line on stdout. A reader that went away (`| head`) isn't an error.
+fn print_json(value: serde_json::Value) {
+    let _ = writeln!(std::io::stdout(), "{value}");
+}
+
+/// The line on stderr that shows how far the encodes are, when that is a
+/// terminal.
+struct ProgressLine {
+    on: bool,
+    total: usize,
+    finished: usize,
+    active: Vec<(PathBuf, Arc<EncodeProgress>)>,
+}
+
+impl ProgressLine {
+    const EVERY: Duration = Duration::from_millis(100);
+
+    fn follow(&mut self, event: &ConvEvent) {
+        match event {
+            ConvEvent::Begin { path, progress, .. } => {
+                self.active.push((path.clone(), Arc::clone(progress)));
+            }
+            ConvEvent::Done { path, .. }
+            | ConvEvent::Error { path, .. }
+            | ConvEvent::Cancelled { path } => {
+                self.active.retain(|(p, _)| p != path);
+                self.finished += 1;
+            }
+            ConvEvent::Finished { .. } => {}
+        }
+    }
+
+    fn text(&self, width: usize) -> String {
+        let running: f32 = self.active.iter().map(|(_, p)| p.fraction()).sum();
+        let percent = (self.finished as f32 + running) / self.total.max(1) as f32 * 100.;
+        let names: Vec<_> = self
+            .active
+            .iter()
+            .filter_map(|(p, _)| Some(p.file_name()?.to_string_lossy()))
+            .collect();
+        let line = format!(
+            "  {percent:3.0}%  {}/{}  {}",
+            self.finished,
+            self.total,
+            names.join(", ")
+        );
+        // Must stay on one line to be cleared. Wide letters take two cells.
+        let mut cells = 0;
+        line.chars()
+            .map(|c| if c.is_control() { '?' } else { c })
+            .take_while(|c| {
+                cells += if c.is_ascii() { 1 } else { 2 };
+                cells < width
+            })
+            .collect()
+    }
+
+    fn draw(&self) {
+        if self.on && !self.active.is_empty() {
+            let width = crossterm::terminal::size().map_or(80, |(w, _)| w.into());
+            eprint!("\r\x1b[K{}", self.text(width));
+        }
+    }
+
+    fn clear(&self) {
+        if self.on {
+            eprint!("\r\x1b[K");
+        }
+    }
+}
+
 /// Prints each event as it comes; `on_event` sees it first. Returns the
 /// files done and their total sizes before and after.
 fn report(
     rx: mpsc::Receiver<ConvEvent>,
-    quiet: bool,
+    style: Output,
     total_files: usize,
     mut on_event: impl FnMut(&ConvEvent),
 ) -> (usize, u64, u64) {
@@ -234,8 +405,25 @@ fn report(
     let mut total_orig = 0u64;
     let mut total_enc = 0u64;
 
-    for event in rx {
+    let mut progress = ProgressLine {
+        on: style != Output::Quiet && std::io::stderr().is_terminal(),
+        total: total_files,
+        finished: 0,
+        active: vec![],
+    };
+
+    loop {
+        let event = match rx.recv_timeout(ProgressLine::EVERY) {
+            Ok(event) => event,
+            Err(RecvTimeoutError::Timeout) => {
+                progress.draw();
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
         on_event(&event);
+        progress.follow(&event);
+        progress.clear();
         match event {
             ConvEvent::Begin { .. } => {}
             ConvEvent::Done {
@@ -249,8 +437,21 @@ fn report(
                 success += 1;
                 total_orig += orig_size;
                 total_enc += enc_size;
-                if quiet {
-                    continue;
+                match style {
+                    Output::Text => {}
+                    Output::Quiet => continue,
+                    Output::Json => {
+                        print_json(json!({
+                            "event": "done",
+                            "source": path.to_string_lossy(),
+                            "output": output.as_deref().map(Path::to_string_lossy),
+                            "original_size": orig_size,
+                            "encoded_size": enc_size,
+                            "seconds": elapsed.as_secs_f64(),
+                            "score": score,
+                        }));
+                        continue;
+                    }
                 }
 
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -271,12 +472,26 @@ fn report(
                     println!("    SSIMULACRA 2: {}", score_str(s));
                 }
             }
+            ConvEvent::Error { path, error } if style == Output::Json => print_json(json!({
+                "event": "error",
+                "source": path.to_string_lossy(),
+                "error": error,
+            })),
             ConvEvent::Error { path, error } => {
                 eprintln!("  {} {}: {error}", cross(), path.display());
             }
             ConvEvent::Cancelled { .. } => {}
             ConvEvent::Finished { elapsed, .. } => {
-                if !quiet && total_files > 1 && total_orig > 0 {
+                if style == Output::Json {
+                    print_json(json!({
+                        "event": "finished",
+                        "files": total_files,
+                        "converted": success,
+                        "original_size": total_orig,
+                        "encoded_size": total_enc,
+                        "seconds": elapsed.as_secs_f64(),
+                    }));
+                } else if style == Output::Text && total_files > 1 && total_orig > 0 {
                     println!(
                         "\nDone: {success}/{total_files} files in {elapsed:.2?}\n\
                              Original: {}  ->  Encoded: {}  ({}, ~{:.1}x smaller)",
@@ -306,6 +521,12 @@ fn size_str(bytes: u64, style: Style) -> String {
 /// The mark before an error, for stderr.
 fn cross() -> String {
     "x".if_supports_color(Stream::Stderr, |t| t.red())
+        .to_string()
+}
+
+/// The same mark for stdout.
+fn cross_out() -> String {
+    "x".if_supports_color(Stream::Stdout, |t| t.red())
         .to_string()
 }
 
