@@ -47,6 +47,7 @@ src/
 
 python/               # PyO3/maturin Python bindings (`avif_converter.encode`)
 tests/                # Encoder output pinned byte for byte
+packaging/fedora/     # RPM spec and build script (`build-rpm.sh [--install]`, builds in /mnt/ram)
 vendor/ssimulacra2/   # Vendored ssimulacra2 with an error map
 vendor/rav1e/         # Vendored & pruned still-image rav1e (patches marked `avif-converter:`)
 ```

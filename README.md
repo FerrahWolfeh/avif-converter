@@ -23,8 +23,12 @@ Needs Rust, `nasm`, `pkg-config` and libdav1d with its headers
 cargo install --path .
 ```
 
-`--no-default-features --features cli` leaves the window out. There is a
-`PKGBUILD` for Arch.
+`--no-default-features --features cli` leaves the window out.
+
+On Fedora, `packaging/fedora/build-rpm.sh --install` builds an RPM from the last
+commit and installs it, with completions and manual pages; `sudo dnf remove
+avif-converter` takes it all out. It builds in `/mnt/ram` if there is one. There
+is a `PKGBUILD` for Arch.
 
 ## Converting
 
