@@ -4,7 +4,10 @@ use std::sync::Mutex;
 
 use color_eyre::eyre::{eyre, Result};
 use image::{DynamicImage, GenericImageView, Pixel};
-use ssimulacra2::{compute_frame_ssimulacra2, ColorPrimaries, Rgb, TransferCharacteristic};
+use ssimulacra2::{
+    compute_frame_ssimulacra2, compute_frame_ssimulacra2_with_map, local_score, ColorPrimaries,
+    ErrorMap, Rgb, TransferCharacteristic,
+};
 
 /// SSIMULACRA 2 of `encoded` against `source`, both sRGB. Roughly: 90 is
 /// visually lossless, 70 high quality, 50 medium; it can go below 0.
@@ -13,6 +16,68 @@ use ssimulacra2::{compute_frame_ssimulacra2, ColorPrimaries, Rgb, TransferCharac
 /// white, keeping the worse score (as libjxl's tool does), so colour hidden
 /// under full transparency does not count.
 pub fn ssimulacra2(source: &DynamicImage, encoded: &DynamicImage) -> Result<f64> {
+    worst_score(source, encoded, |a, b| {
+        Ok((compute_frame_ssimulacra2(a, b)?, ()))
+    })
+    .map(|(score, ())| score)
+}
+
+/// The score, and for each pixel the score the image would have if all of it
+/// were as damaged as that place. This is our own way to show where the
+/// score is lost, not part of SSIMULACRA 2.
+pub fn ssimulacra2_map(source: &DynamicImage, encoded: &DynamicImage) -> Result<(f64, Vec<f32>)> {
+    let (score, map) = worst_score(source, encoded, compute_frame_ssimulacra2_with_map)?;
+    Ok((score, local_scores(&map)))
+}
+
+/// Adds the scales up at full size, smoothly, and turns errors into scores.
+fn local_scores(map: &ErrorMap) -> Vec<f32> {
+    let Some(full) = map.scales.first() else {
+        return vec![];
+    };
+    let (w, h) = (full.width, full.height);
+    let mut out = vec![0f32; w * h];
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let rows = h.div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        for (i, out) in out.chunks_mut(rows * w).enumerate() {
+            s.spawn(move || {
+                for (y, row) in out.chunks_mut(w).enumerate() {
+                    let y = i * rows + y;
+                    for (n, scale) in map.scales.iter().enumerate() {
+                        // Between the centres of the scale's pixels.
+                        let at = |v: usize, len: usize| {
+                            let v = (v as f32 + 0.5) / (1 << n) as f32 - 0.5;
+                            let v = v.clamp(0., (len - 1) as f32);
+                            (v as usize, (v as usize + 1).min(len - 1), v.fract())
+                        };
+                        let (y0, y1, fy) = at(y, scale.height);
+                        let line = |y: usize| &scale.errors[y * scale.width..][..scale.width];
+                        let (top, bottom) = (line(y0), line(y1));
+                        for (x, out) in row.iter_mut().enumerate() {
+                            let (x0, x1, fx) = at(x, scale.width);
+                            let mix = |r: &[f32]| r[x0] + (r[x1] - r[x0]) * fx;
+                            let (top, bottom) = (mix(top), mix(bottom));
+                            *out += top + (bottom - top) * fy;
+                        }
+                    }
+                    for v in row {
+                        *v = local_score(f64::from(*v)) as f32;
+                    }
+                }
+            });
+        }
+    });
+    out
+}
+
+/// Runs `compute` on the images over each background they need, and returns
+/// the result with the lowest score.
+fn worst_score<T>(
+    source: &DynamicImage,
+    encoded: &DynamicImage,
+    compute: impl Fn(Rgb, Rgb) -> std::result::Result<(f64, T), ssimulacra2::Ssimulacra2Error>,
+) -> Result<(f64, T)> {
     // One score at a time: it needs ~100 bytes per pixel (several GB for a
     // 25 MP image) and is already parallel inside, so running it on every
     // encoder thread at once only multiplies memory.
@@ -23,13 +88,15 @@ pub fn ssimulacra2(source: &DynamicImage, encoded: &DynamicImage) -> Result<f64>
         source.color().has_alpha() && source.pixels().any(|(_, _, p)| p.channels()[3] < 255);
     let backgrounds: &[f32] = if translucent { &[0.0, 1.0] } else { &[0.0] };
 
-    let mut worst = f64::INFINITY;
+    let mut worst: Option<(f64, T)> = None;
     for &bg in backgrounds {
-        let score = compute_frame_ssimulacra2(srgb(source, bg)?, srgb(encoded, bg)?)
+        let result = compute(srgb(source, bg)?, srgb(encoded, bg)?)
             .map_err(|e| eyre!("SSIMULACRA 2: {e}"))?;
-        worst = worst.min(score);
+        if worst.as_ref().is_none_or(|(score, _)| result.0 < *score) {
+            worst = Some(result);
+        }
     }
-    Ok(worst)
+    Ok(worst.expect("there is always a background"))
 }
 
 /// Normalised RGB composited on a grey level `bg`, keeping 16-bit precision
@@ -92,6 +159,23 @@ mod tests {
         }
         let score = ssimulacra2(&src.into(), &enc.into()).unwrap();
         assert!((score - 100.0).abs() < 1e-6, "score = {score}");
+    }
+
+    #[test]
+    fn map_shows_where_the_damage_is() {
+        let src = gradient(|_| 255);
+        let mut enc = src.clone();
+        for (x, y, p) in enc.enumerate_pixels_mut() {
+            if x >= 48 && y >= 48 && (x + y) % 2 == 0 {
+                p.0[1] = p.0[1].saturating_sub(60);
+            }
+        }
+        let (src, enc) = (src.into(), enc.into());
+        let (score, map) = ssimulacra2_map(&src, &enc).unwrap();
+        assert_eq!(score, ssimulacra2(&src, &enc).unwrap());
+        assert_eq!(map.len(), 64 * 64);
+        let (clean, damaged) = (map[8 * 64 + 8], map[56 * 64 + 56]);
+        assert!(damaged < 50. && clean > damaged + 30., "{clean} {damaged}");
     }
 
     #[test]

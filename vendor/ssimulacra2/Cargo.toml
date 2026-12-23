@@ -1,0 +1,26 @@
+[package]
+name = "ssimulacra2"
+version = "0.5.1"
+edition = "2021"
+description = "Rust implementation of the SSIMULACRA2 metric, vendored for avif-converter"
+repository = "https://github.com/rust-av/ssimulacra2"
+license = "BSD-2-Clause"
+publish = false
+
+[features]
+default = ["rayon"]
+
+[dependencies]
+num-traits = "0.2.15"
+rayon = { version = "1.5.3", optional = true }
+thiserror = "2.0.9"
+yuvxyb = "0.4.1"
+
+[build-dependencies]
+yuvxyb-math = "0.1"
+
+[lints.rust]
+warnings = "allow"
+
+[lints.clippy]
+all = "allow"

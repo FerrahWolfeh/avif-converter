@@ -11,7 +11,7 @@ readme = ""
 
 [workspace]
 # python/: the Python module for the ComfyUI node, built with maturin.
-members = [".", "python", "vendor/rav1e"]
+members = [".", "python", "vendor/rav1e", "vendor/ssimulacra2"]
 
 [lib]
 name = "avif_converter"
@@ -126,3 +126,5 @@ opt-level = 3
 # changes marked "avif-converter:"). Vendored from crates.io 0.8.1.
 [patch.crates-io]
 rav1e = { path = "vendor/rav1e" }
+# With the map of where the score is lost (see vendor/ssimulacra2).
+ssimulacra2 = { path = "vendor/ssimulacra2" }

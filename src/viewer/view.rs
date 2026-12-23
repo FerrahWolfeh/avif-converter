@@ -33,6 +33,8 @@ enum Mode {
     Flip,
     /// The amplified absolute difference.
     Difference,
+    /// The AVIF under a map of where SSIMULACRA 2 loses its score.
+    ErrorMap,
 }
 
 /// How the window looks at the image: kept when the next image is the same
@@ -44,6 +46,7 @@ pub(super) struct View {
     flipped: bool,
     split: f32,
     gain: f32,
+    opacity: f32,
     zoom: f32,
     pan: Vec2,
 }
@@ -60,6 +63,8 @@ pub(super) struct Compare {
     /// The divider, in image pixels from the left.
     split: f32,
     gain: f32,
+    /// Of the error map, 0..=1.
+    opacity: f32,
     /// Screen points per image pixel.
     zoom: f32,
     /// Where the image's top-left corner is, from the canvas' top-left.
@@ -85,8 +90,14 @@ struct Tiles(Vec<(Rect, TextureHandle)>);
 
 enum Score {
     None,
-    Running(Receiver<Result<f64>>),
-    Done(f64),
+    Running(Receiver<Result<(f64, Vec<f32>)>>),
+    Done {
+        score: f64,
+        /// Local scores, one per pixel; see `metric::ssimulacra2_map`.
+        map: Vec<f32>,
+        /// Uploaded when first shown.
+        tiles: Option<Tiles>,
+    },
     Failed(String),
 }
 
@@ -151,11 +162,15 @@ impl Tiles {
 
     /// Draws the tiles with the image's top-left at `origin`.
     fn paint(&self, painter: &Painter, origin: Pos2, zoom: f32) {
+        self.paint_tinted(painter, origin, zoom, Color32::WHITE);
+    }
+
+    fn paint_tinted(&self, painter: &Painter, origin: Pos2, zoom: f32, tint: Color32) {
         let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
         for (at, texture) in &self.0 {
             let rect = Rect::from_min_size(origin + at.min.to_vec2() * zoom, at.size() * zoom);
             if painter.clip_rect().intersects(rect) {
-                painter.image(texture.id(), rect, uv, Color32::WHITE);
+                painter.image(texture.id(), rect, uv, tint);
             }
         }
     }
@@ -189,6 +204,7 @@ impl Compare {
             flipped: live,
             split: width / 2.0,
             gain: 4.0,
+            opacity: 0.8,
             zoom: 1.0,
             pan: Vec2::ZERO,
             fit: true,
@@ -202,6 +218,7 @@ impl Compare {
             compare.flipped = view.flipped;
             compare.split = view.split;
             compare.gain = view.gain;
+            compare.opacity = view.opacity;
             compare.zoom = view.zoom;
             compare.pan = view.pan;
             compare.fit = false;
@@ -216,6 +233,7 @@ impl Compare {
             flipped: self.flipped,
             split: self.split,
             gain: self.gain,
+            opacity: self.opacity,
             zoom: self.zoom,
             pan: self.pan,
         }
@@ -265,6 +283,9 @@ impl Compare {
             if i.key_pressed(Key::Num3) {
                 self.mode = Mode::Difference;
             }
+            if i.key_pressed(Key::Num4) {
+                self.mode = Mode::ErrorMap;
+            }
             if i.key_pressed(Key::Space) {
                 if self.mode == Mode::Flip {
                     self.flipped = !self.flipped;
@@ -290,6 +311,20 @@ impl Compare {
                         .text("gain"),
                 );
             }
+            ui.selectable_value(&mut self.mode, Mode::ErrorMap, "4 Error map")
+                .on_hover_text(
+                    "Where SSIMULACRA 2 loses its score: each place gets the score \
+                     the image would have if all of it were like that.\n\
+                     This is avif-converter's own reading, not an official \
+                     SSIMULACRA 2 visualisation.",
+                );
+            if self.mode == Mode::ErrorMap {
+                ui.add(egui::Slider::new(&mut self.opacity, 0.0..=1.0).text("opacity"));
+                for score in [80, 70, 50, 30] {
+                    let [r, g, b, _] = heat(score as f32);
+                    ui.colored_label(Color32::from_rgb(r, g, b), format!("■ {score}"));
+                }
+            }
             ui.separator();
             if ui.button("Fit (F)").clicked() {
                 self.fit = true;
@@ -310,7 +345,7 @@ impl Compare {
                     ui.spinner();
                     ui.label("SSIMULACRA 2…");
                 }
-                Score::Done(score) => {
+                Score::Done { score, .. } => {
                     ui.label(format!("SSIMULACRA 2: {score:.2}"));
                 }
                 Score::Failed(e) => {
@@ -360,8 +395,14 @@ impl Compare {
         let a = self.original.side.image.get_pixel(x, y).0;
         let b = self.encoded.side.image.get_pixel(x, y).0;
         let fmt = |p: [u8; 4]| format!("{:3} {:3} {:3} {:3}", p[0], p[1], p[2], p[3]);
+        let local = match &self.score {
+            Score::Done { map, .. } if self.mode == Mode::ErrorMap => map
+                .get(y as usize * w as usize + x as usize)
+                .map_or(String::new(), |s| format!("   local score {s:.0}")),
+            _ => String::new(),
+        };
         Some(format!(
-            "x {x:5} y {y:5}   original {}   avif {}",
+            "x {x:5} y {y:5}   original {}   avif {}{local}",
             fmt(a),
             fmt(b)
         ))
@@ -514,7 +555,34 @@ impl Compare {
                     &text,
                 );
             }
+            Mode::ErrorMap => self.paint_error_map(ui.ctx(), &painter, origin),
         }
+    }
+
+    /// The AVIF with the error map over it, or a note until there is one.
+    fn paint_error_map(&mut self, ctx: &egui::Context, painter: &Painter, origin: Pos2) {
+        self.encoded.tiles.paint(painter, origin, self.zoom);
+        if self.live.is_none() && matches!(self.score, Score::None) {
+            self.start_score(ctx);
+        }
+        let (w, h) = self.original.side.image.dimensions();
+        let text = match &mut self.score {
+            Score::Done { map, tiles, .. } => {
+                let tiles = tiles.get_or_insert_with(|| {
+                    let rgba = map.iter().flat_map(|&s| heat(s)).collect();
+                    let image = RgbaImage::from_raw(w, h, rgba).unwrap_or_default();
+                    Tiles::upload(ctx, "error map", &image)
+                });
+                let tint = Color32::WHITE.gamma_multiply(self.opacity);
+                tiles.paint_tinted(painter, origin, self.zoom, tint);
+                "where the score is lost (unofficial)"
+            }
+            Score::Failed(_) => "no error map",
+            _ if self.live.is_some() => "error map: once the encode is saved",
+            _ => "error map…",
+        };
+        let at = painter.clip_rect().min + vec2(8.0, 8.0);
+        label(painter, at, Align2::LEFT_TOP, text);
     }
 
     /// Sets the zoom, keeping the image point under `anchor` (from the
@@ -540,7 +608,7 @@ impl Compare {
                 let mut source = crate::image_file::ImageFile::new_from_path(&original)?;
                 source.load_image_data(false)?;
                 let decoded = crate::decoder::decode_avif(&std::fs::read(&encoded)?)?;
-                crate::metric::ssimulacra2(&source.bitmap, &decoded)
+                crate::metric::ssimulacra2_map(&source.bitmap, &decoded)
             })();
             let _ = tx.send(score);
             ctx.request_repaint();
@@ -551,12 +619,33 @@ impl Compare {
     fn poll_score(&mut self) {
         if let Score::Running(rx) = &self.score {
             match rx.try_recv() {
-                Ok(Ok(score)) => self.score = Score::Done(score),
+                Ok(Ok((score, map))) => {
+                    self.score = Score::Done {
+                        score,
+                        map,
+                        tiles: None,
+                    }
+                }
                 Ok(Err(e)) => self.score = Score::Failed(format!("SSIMULACRA 2: {e}")),
                 Err(_) => {}
             }
         }
     }
+}
+
+/// The error map's colour for a local score: clear from 90 up, then yellow
+/// through red to dark purple at 30. Gets darker all the way, so it doesn't
+/// depend on telling hues apart.
+fn heat(score: f32) -> [u8; 4] {
+    const STOPS: [[f32; 4]; 4] = [
+        [255., 235., 90., 0.],
+        [250., 160., 40., 170.],
+        [215., 50., 60., 225.],
+        [90., 0., 110., 255.],
+    ];
+    let at = ((90. - score) / 20.).clamp(0., 3.);
+    let (i, t) = ((at as usize).min(2), at - (at as usize).min(2) as f32);
+    std::array::from_fn(|c| (STOPS[i][c] + (STOPS[i + 1][c] - STOPS[i][c]) * t).round() as u8)
 }
 
 /// White text on a dark box.
@@ -767,6 +856,80 @@ mod tests {
             frame(&ctx, &mut c, vec![]);
         }
         assert!((c.zoom * w as f32 - c.canvas.width()).abs() < 0.5);
+    }
+
+    #[test]
+    fn heat_covers_the_scale() {
+        assert_eq!(heat(100.)[3], 0);
+        assert_eq!(heat(90.)[3], 0);
+        assert_eq!(heat(70.), [250, 160, 40, 170]);
+        assert_eq!(heat(30.), [90, 0, 110, 255]);
+        assert_eq!(heat(-500.), heat(30.));
+    }
+
+    /// Key 4 scores both files and draws the map over the AVIF.
+    #[test]
+    fn error_map_is_drawn() {
+        use avif_converter::encoders::avif::encode::Encoder;
+        let dir = std::env::temp_dir().join(format!("avif-error-map-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (png, avif) = (dir.join("a.png"), dir.join("a.avif"));
+        let image = RgbaImage::from_fn(300, 200, |x, y| {
+            image::Rgba([(x * y % 251) as u8, (x * 7 % 256) as u8, y as u8, 255])
+        });
+        image.save(&png).unwrap();
+        let pixels: Vec<_> = image
+            .pixels()
+            .map(|p| rgb::RGB8::new(p[0], p[1], p[2]))
+            .collect();
+        let encoder = Encoder::new().with_quality(20.).with_speed(10);
+        let file = encoder.encode_rgb(imgref::Img::new(&pixels[..], 300, 200));
+        std::fs::write(&avif, file.unwrap().avif_file).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut c = None;
+        ctx.run_ui(RawInput::default(), |ui| {
+            let side = |path: &PathBuf| Side {
+                path: path.clone(),
+                ..side(image.clone())
+            };
+            let loaded = Loaded {
+                original: side(&png),
+                encoded: side(&avif),
+                live: None,
+            };
+            c = Some(Compare::new(ui.ctx(), loaded, None))
+        })
+        .textures_delta
+        .clear();
+        let mut c = c.unwrap();
+        let key = Event::Key {
+            key: Key::Num4,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        frame(&ctx, &mut c, vec![key]);
+        for _ in 0..1000 {
+            frame(&ctx, &mut c, vec![]);
+            if !matches!(c.score, Score::Running(_)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        frame(&ctx, &mut c, vec![]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        match &c.score {
+            Score::Done { map, tiles, .. } => {
+                assert_eq!(map.len(), 300 * 200);
+                assert!(tiles.is_some());
+            }
+            Score::Failed(e) => panic!("{e}"),
+            _ => panic!("not scored"),
+        }
+        let text = c.readout(screen(&c, vec2(150., 100.))).unwrap();
+        assert!(text.contains("local score"), "{text}");
     }
 
     #[test]
