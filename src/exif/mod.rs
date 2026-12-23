@@ -1,3 +1,5 @@
+use crate::encoders::avif::format::constants::{ColorPrimaries, TransferCharacteristics};
+use crate::isobmff;
 use avif_converter::comfy;
 use color_eyre::eyre::Result;
 use image::{metadata::Orientation, ImageDecoder, ImageFormat};
@@ -13,6 +15,8 @@ pub struct SourceMetadata {
     pub exif: Vec<u8>,
     pub xmp: Vec<u8>,
     pub icc: Vec<u8>,
+    /// The colours of the pixels, if named and not sRGB's by default.
+    pub color: Option<(ColorPrimaries, TransferCharacteristics)>,
     /// To apply to the pixels; `exif` and `xmp` already say they are upright.
     pub orientation: Orientation,
 }
@@ -49,19 +53,49 @@ impl SourceMetadata {
             }
         }
 
-        // Bytes 16..20 name the profile's colour space. We always write RGB,
-        // so a grey or CMYK profile no longer fits.
-        let mut icc = decoder.icc_profile().ok().flatten().unwrap_or_default();
-        if icc.get(16..20) != Some(b"RGB ") {
-            icc.clear();
-        }
-
         Ok(Self {
             exif,
             xmp,
-            icc,
+            icc: rgb_profile(decoder.icc_profile().ok().flatten().unwrap_or_default()),
+            color: None,
             orientation,
         })
+    }
+
+    /// The metadata of an AVIF file. `decode_avif` already turns the pixels
+    /// as `irot` and `imir` say; the Exif orientation doesn't count in AVIF.
+    pub fn read_avif(data: &[u8]) -> Self {
+        let mut m = isobmff::metadata(data);
+        let exif = if m.exif.is_empty() {
+            vec![]
+        } else {
+            let _ = Orientation::remove_from_exif_chunk(&mut m.exif);
+            [&[0; 4], m.exif.as_slice()].concat()
+        };
+        let primaries = m.primaries.and_then(|v| ColorPrimaries::try_from(v).ok());
+        let transfer = m
+            .transfer
+            .and_then(|v| TransferCharacteristics::try_from(v).ok());
+        let color = primaries.zip(transfer).filter(|&(p, t)| {
+            p != ColorPrimaries::Unspecified && t != TransferCharacteristics::Unspecified
+        });
+        Self {
+            exif,
+            xmp: upright_xmp(m.xmp),
+            icc: rgb_profile(m.icc),
+            color,
+            orientation: Orientation::NoTransforms,
+        }
+    }
+}
+
+/// `icc`, or nothing if it isn't for RGB: bytes 16..20 name its colour space.
+/// We always write RGB, so a grey or CMYK profile no longer fits.
+fn rgb_profile(icc: Vec<u8>) -> Vec<u8> {
+    if icc.get(16..20) == Some(b"RGB ") {
+        icc
+    } else {
+        vec![]
     }
 }
 
@@ -227,5 +261,76 @@ mod tests {
         let turned = b"<a tiff:Orientation=\"6\"/><tiff:Orientation>8</tiff:Orientation>";
         let upright = b"<a tiff:Orientation=\"1\"/><tiff:Orientation>1</tiff:Orientation>";
         assert_eq!(upright_xmp(turned.to_vec()), upright);
+    }
+
+    /// Made by libavif: 64x48, red top left, green top right and blue below,
+    /// shown transposed (orientation 5: `irot` and `imir`), with Exif, XMP
+    /// and an ICC profile.
+    #[test]
+    fn avif_is_turned_upright_and_keeps_its_metadata() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/testdata/turned.avif");
+        let mut file = ImageFile::new_from_path(path.as_ref()).unwrap();
+        file.load_image_data(false).unwrap();
+        assert_eq!((file.width, file.height), (48, 64));
+        let image = file.bitmap.to_rgb8();
+        for (x, y, channel) in [(8, 8, 0), (8, 56, 1), (40, 32, 2)] {
+            let p = image.get_pixel(x, y).0;
+            assert!(p[channel] > 200, "({x}, {y}): {p:?}");
+        }
+
+        file.convert_to_avif_stored(Encoder::new().with_speed(10), false)
+            .unwrap();
+        let old = isobmff::metadata(&std::fs::read(path).unwrap());
+        let new = isobmff::metadata(&file.encoded_data);
+        assert_eq!(old.transforms.len(), 2);
+        assert!(new.transforms.is_empty());
+        assert!(!old.xmp.is_empty() && new.xmp == old.xmp);
+        assert!(!old.icc.is_empty() && new.icc == old.icc);
+        assert!(new.exif.windows(4).any(|w| w == b"Cam\0"));
+    }
+
+    #[test]
+    fn avif_keeps_its_colour_space_and_deep_alpha() {
+        let (w, h) = (64, 48);
+        // Steps finer than 8 bits hold, in alpha and in colour.
+        let level = |x: usize| 30000 + x as u16 * 64;
+        let rgba: Vec<rgb::RGBA<u16>> = (0..w * h)
+            .map(|i| rgb::RGBA::new(level(i % w), level(i % w), level(i % w), level(i % w)))
+            .collect();
+        let encoder = || Encoder::new().with_speed(6).with_bit_depth(12);
+        let avif = encoder()
+            .with_quality(100.)
+            .with_alpha_quality(100.)
+            // Without `irot` it doesn't count, so it must not turn the copy.
+            .with_exif_data([&[0; 4], tiff(6).as_slice()].concat())
+            .with_color(
+                ColorPrimaries::DisplayP3,
+                TransferCharacteristics::Smpte2084,
+            )
+            .encode_rgba16(imgref::Img::new(&rgba[..], w, h))
+            .unwrap()
+            .avif_file;
+        let path = std::env::temp_dir().join(format!("avif-deep-{}.avif", std::process::id()));
+        std::fs::write(&path, avif).unwrap();
+        let mut file = ImageFile::new_from_path(&path).unwrap();
+        file.load_image_data(false).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let encoder = encoder().with_quality(100.).with_alpha_quality(100.);
+        file.convert_to_avif_stored(encoder, false).unwrap();
+
+        let m = isobmff::metadata(&file.encoded_data);
+        assert_eq!((m.primaries, m.transfer), (Some(12), Some(16)));
+        assert_eq!(m.exif, tiff(1));
+        let decoded = file.get_avif_bitmap().unwrap().to_rgba16();
+        assert_eq!(decoded.dimensions(), (64, 48));
+        let mut levels = std::collections::BTreeSet::new();
+        for (x, _, p) in decoded.enumerate_pixels() {
+            for c in p.0 {
+                assert!(c.abs_diff(level(x as usize)) < 100, "{x}: {p:?}");
+            }
+            levels.insert(p.0[3]);
+        }
+        // 8 bits would leave 16 levels.
+        assert!(levels.len() > 32, "{} levels", levels.len());
     }
 }

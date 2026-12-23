@@ -8,10 +8,10 @@ use dav1d::pixel::{MatrixCoefficients, YUVRange};
 use dav1d::{PixelLayout, PlanarImageComponent};
 use image::{DynamicImage, ImageBuffer};
 
-use crate::isobmff::{self, CodedImage};
+use crate::isobmff::{self, CodedImage, Transform};
 
 /// Decodes an AVIF file to RGB(A): 8 bits per channel for 8-bit images,
-/// 16 for 10 and 12-bit ones.
+/// 16 for 10 and 12-bit ones. Turned the way the container says to show it.
 pub fn decode_avif(data: &[u8]) -> Result<DynamicImage> {
     let coded = isobmff::coded_images(data).map_err(|e| eyre!("AVIF: {e}"))?;
     let mut color = Planes::decode(&coded.color)?;
@@ -30,7 +30,7 @@ pub fn decode_avif(data: &[u8]) -> Result<DynamicImage> {
     let alpha = alpha.map(|a| a.normalised(0));
     let (w, h) = (color.width as u32, color.height as u32);
     let pixels = rgb.as_chunks::<3>().0.iter().enumerate();
-    let image = match (color.depth > 8, alpha) {
+    let mut image = match (color.depth > 8, alpha) {
         (false, None) => DynamicImage::ImageRgb8(ImageBuffer::from_vec(w, h, to_u8(&rgb)).unwrap()),
         (true, None) => {
             DynamicImage::ImageRgb16(ImageBuffer::from_vec(w, h, to_u16(&rgb)).unwrap())
@@ -46,6 +46,16 @@ pub fn decode_avif(data: &[u8]) -> Result<DynamicImage> {
             }
         }
     };
+    for transform in isobmff::metadata(data).transforms {
+        image = match transform {
+            Transform::Rotate(0) => image,
+            Transform::Rotate(1) => image.rotate270(),
+            Transform::Rotate(2) => image.rotate180(),
+            Transform::Rotate(_) => image.rotate90(),
+            Transform::FlipVertical => image.flipv(),
+            Transform::FlipHorizontal => image.fliph(),
+        };
+    }
     Ok(image)
 }
 

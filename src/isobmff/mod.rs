@@ -50,6 +50,18 @@ pub enum BoxDetail {
         matrix: u16,
         full_range: bool,
     },
+    /// `colr` with an ICC profile.
+    Icc {
+        profile: Vec<u8>,
+    },
+    /// Rotation, in quarter turns anticlockwise.
+    Irot {
+        turns: u8,
+    },
+    /// Mirroring: 0 swaps top and bottom, 1 left and right.
+    Imir {
+        axis: u8,
+    },
     Pixi {
         channels: u8,
         /// Bit depth of the first channel.
@@ -61,6 +73,8 @@ pub enum BoxDetail {
     Infe {
         id: u32,
         item_type: [u8; 4],
+        /// A `mime` item holding a plain XMP packet.
+        xmp: bool,
     },
     Pitm {
         primary_id: u32,
@@ -248,7 +262,7 @@ pub fn parse_bytes(data: &[u8]) -> Result<ParsedAvif, String> {
             }
         }
         if let Some(raw) = items.exif_payload(data) {
-            exif_tags = exif_reader::decode_exif(raw).unwrap_or_default();
+            exif_tags = exif_reader::decode_exif(&raw).unwrap_or_default();
         }
     }
 
@@ -278,13 +292,70 @@ pub fn coded_images(data: &[u8]) -> Result<CodedAvif<'_>, String> {
 }
 
 /// The TIFF data of the file's Exif item, if it has one.
-pub fn exif_tiff(data: &[u8]) -> Result<Option<&[u8]>, String> {
+pub fn exif_tiff(data: &[u8]) -> Result<Option<Cow<'_, [u8]>>, String> {
     let root_boxes = walk_box_list(data, 0, data.len());
     let meta = root_boxes
         .iter()
         .find(|n| &n.fourcc == b"meta")
         .ok_or("not an AVIF (no meta box)")?;
     Ok(MetaItems::collect(meta).exif_payload(data))
+}
+
+/// One step of turning the coded picture into the one to show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transform {
+    /// Quarter turns anticlockwise.
+    Rotate(u8),
+    FlipVertical,
+    FlipHorizontal,
+}
+
+/// What the file says about its primary image besides the coded pixels.
+/// Missing or broken parts are empty.
+#[derive(Debug, Default)]
+pub struct Metadata {
+    /// TIFF data.
+    pub exif: Vec<u8>,
+    pub xmp: Vec<u8>,
+    pub icc: Vec<u8>,
+    /// In the order to apply them.
+    pub transforms: Vec<Transform>,
+    /// `nclx` codes.
+    pub primaries: Option<u16>,
+    pub transfer: Option<u16>,
+}
+
+pub fn metadata(data: &[u8]) -> Metadata {
+    let mut out = Metadata::default();
+    let root_boxes = walk_box_list(data, 0, data.len());
+    let Some(meta) = root_boxes.iter().find(|n| &n.fourcc == b"meta") else {
+        return out;
+    };
+    let items = MetaItems::collect(meta);
+    out.exif = items
+        .exif_payload(data)
+        .map(Cow::into_owned)
+        .unwrap_or_default();
+    out.xmp = items
+        .xmp
+        .and_then(|id| items.item_data(id, data).ok())
+        .map(Cow::into_owned)
+        .unwrap_or_default();
+    for detail in items.primary().iter().flat_map(|&p| items.properties_of(p)) {
+        match detail {
+            BoxDetail::Icc { profile } => out.icc.clone_from(profile),
+            BoxDetail::Irot { turns } => out.transforms.push(Transform::Rotate(*turns)),
+            BoxDetail::Imir { axis: 0 } => out.transforms.push(Transform::FlipVertical),
+            BoxDetail::Imir { .. } => out.transforms.push(Transform::FlipHorizontal),
+            BoxDetail::Colr {
+                primaries,
+                transfer,
+                ..
+            } => (out.primaries, out.transfer) = (Some(*primaries), Some(*transfer)),
+            _ => {}
+        }
+    }
+    out
 }
 
 // ─── Box walking ─────────────────────────────────────────────────────────────
@@ -411,13 +482,19 @@ fn detail_of(fourcc: &[u8; 4], version: u8, flags: u32, payload: &[u8]) -> Optio
             })
         }
         // Versions 0 and 1 carry no item_type; AVIF requires version >= 2.
-        b"infe" if version >= 2 => Some(BoxDetail::Infe {
-            id: r.id(version >= 3)?,
-            item_type: {
-                r.skip(2)?; // item_protection_index
-                r.fourcc()?
-            },
-        }),
+        b"infe" if version >= 2 => {
+            let id = r.id(version >= 3)?;
+            r.skip(2)?; // item_protection_index
+            let item_type = r.fourcc()?;
+            // Name, content type, and an encoding if the data is compressed.
+            let mut strings = r.take(r.remaining())?.split(|&b| b == 0).skip(1);
+            let xmp = &item_type == b"mime"
+                && strings.next() == Some(b"application/rdf+xml")
+                && strings.next().is_none_or(<[u8]>::is_empty);
+            Some(BoxDetail::Infe { id, item_type, xmp })
+        }
+        b"irot" => Some(BoxDetail::Irot { turns: r.u8()? & 3 }),
+        b"imir" => Some(BoxDetail::Imir { axis: r.u8()? & 1 }),
         b"pitm" => Some(BoxDetail::Pitm {
             primary_id: r.id(version >= 1)?,
         }),
@@ -458,10 +535,15 @@ fn parse_av1c(r: &mut Reader) -> Option<BoxDetail> {
 }
 
 fn parse_colr(r: &mut Reader) -> Option<BoxDetail> {
-    // colr is not a full box: colour_type, then the nclx payload.
-    // ICC variants (`prof`, `rICC`) are left as Unknown.
-    if &r.fourcc()? != b"nclx" {
-        return None;
+    // colr is not a full box: colour_type, then the payload.
+    match &r.fourcc()? {
+        b"nclx" => {}
+        b"prof" | b"rICC" => {
+            return Some(BoxDetail::Icc {
+                profile: r.take(r.remaining())?.to_vec(),
+            })
+        }
+        _ => return None,
     }
     Some(BoxDetail::Colr {
         primaries: r.u16()?,
@@ -565,6 +647,8 @@ struct MetaItems<'a> {
     primary: Option<u32>,
     /// `(item_id, item_type)` from `iinf`.
     infos: Vec<(u32, [u8; 4])>,
+    /// The first XMP item.
+    xmp: Option<u32>,
     locations: Vec<&'a IlocItem>,
     /// `ipco` children, indexed by `ipma` (1-based).
     properties: Vec<&'a BoxDetail>,
@@ -588,8 +672,11 @@ impl<'a> MetaItems<'a> {
                 b"idat" => m.idat = Some((child.offset + 8, child.offset + child.size)),
                 b"iinf" => {
                     for infe in &child.children {
-                        if let BoxDetail::Infe { id, item_type } = &infe.detail {
+                        if let BoxDetail::Infe { id, item_type, xmp } = &infe.detail {
                             m.infos.push((*id, *item_type));
+                            if *xmp {
+                                m.xmp.get_or_insert(*id);
+                            }
                         }
                     }
                 }
@@ -787,19 +874,16 @@ impl<'a> MetaItems<'a> {
         }
     }
 
-    /// The TIFF data of the first `Exif` item, if it is stored as a single
-    /// extent in the file (construction method 0).
-    fn exif_payload<'d>(&self, data: &'d [u8]) -> Option<&'d [u8]> {
+    /// The TIFF data of the first `Exif` item.
+    fn exif_payload<'d>(&self, data: &'d [u8]) -> Option<Cow<'d, [u8]>> {
         let (id, _) = self.infos.iter().find(|(_, t)| t == b"Exif")?;
-        let loc = self.locations.iter().find(|l| l.item_id == *id)?;
-        if loc.construction_method != 0 || loc.extents.len() != 1 {
-            return None;
-        }
-        let (start, len) = loc.extents[0];
-        let item = data.get(start..start.checked_add(len)?)?;
+        let item = self.item_data(*id, data).ok()?;
         // AVIF Exif item: a u32 offset to the TIFF header, counted after itself.
-        let tiff_off = 4 + read_u32(item, 0) as usize;
-        item.get(tiff_off..)
+        let tiff_off = 4 + read_u32(&item, 0) as usize;
+        match item {
+            Cow::Borrowed(item) => item.get(tiff_off..).map(Cow::Borrowed),
+            Cow::Owned(item) => item.get(tiff_off..).map(|t| Cow::Owned(t.to_vec())),
+        }
     }
 }
 

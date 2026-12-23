@@ -9,7 +9,7 @@ use rgb::{RGB, RGBA};
 
 use crate::encoders::avif::format::{constants, Aviffy, GridLayout};
 
-use super::alpha::blurred_dirty_alpha;
+use super::alpha::{blurred_dirty_alpha, Component};
 
 /// The newly-created image file + extra info FYI
 #[non_exhaustive]
@@ -325,6 +325,11 @@ pub struct Encoder {
     xmp: Vec<u8>,
     /// ICC profile
     icc: Vec<u8>,
+    /// What the pixels are in when there's no ICC profile.
+    color: (
+        constants::ColorPrimaries,
+        constants::TransferCharacteristics,
+    ),
     grid: GridMode,
     progress: Option<Arc<EncodeProgress>>,
     preview: Option<Arc<dyn Preview>>,
@@ -350,6 +355,10 @@ impl Encoder {
             exif: vec![],
             xmp: vec![],
             icc: vec![],
+            color: (
+                constants::ColorPrimaries::Bt709,
+                constants::TransferCharacteristics::Srgb,
+            ),
             grid: GridMode::default(),
             progress: None,
             preview: None,
@@ -447,6 +456,18 @@ impl Encoder {
         self.icc = icc;
         self
     }
+
+    /// Names the colours the pixels are in, sRGB by default. An ICC profile
+    /// goes over this.
+    #[must_use]
+    pub fn with_color(
+        mut self,
+        primaries: constants::ColorPrimaries,
+        transfer: constants::TransferCharacteristics,
+    ) -> Self {
+        self.color = (primaries, transfer);
+        self
+    }
 }
 
 /// Once done with config, call one of the `encode_*` functions
@@ -471,7 +492,33 @@ impl Encoder {
     /// This function takes 8-bit inputs, but will generate an AVIF file using 10-bit depth.
     ///
     /// returns AVIF file with info about sizes about AV1 payload.
-    pub fn encode_rgba(&self, in_buffer: Img<&[RGBA<u8>]>) -> Result<EncodedImage> {
+    pub fn encode_rgba(&self, buffer: Img<&[RGBA<u8>]>) -> Result<EncodedImage> {
+        self.encode_translucent(buffer, 255., |a| a, |a| bitshift_16_bit(a, self.bit_depth))
+    }
+
+    /// Like [`Self::encode_rgba`], from 16-bit pixels (`0..=65535`).
+    pub fn encode_rgba16(&self, buffer: Img<&[RGBA<u16>]>) -> Result<EncodedImage> {
+        let scale = |a: u16, depth: u8| {
+            let max = (1u32 << depth) - 1;
+            ((u32::from(a) * max + 32767) / 65535) as u16
+        };
+        self.encode_translucent(
+            buffer,
+            65535.,
+            |a| scale(a, 8) as u8,
+            |a| scale(a, self.bit_depth),
+        )
+    }
+
+    /// RGBA pixels whose components go up to `in_max`. `alpha8` and `alpha16`
+    /// bring alpha to the encoder's bit depth.
+    fn encode_translucent<T: Component + Into<f32>>(
+        &self,
+        in_buffer: Img<&[RGBA<T>]>,
+        in_max: f32,
+        alpha8: impl Fn(T) -> u8 + Sync,
+        alpha16: impl Fn(T) -> u16 + Sync,
+    ) -> Result<EncodedImage> {
         let new_alpha = blurred_dirty_alpha(in_buffer);
         let buffer = new_alpha.as_ref().map(|b| b.as_ref()).unwrap_or(in_buffer);
 
@@ -482,14 +529,14 @@ impl Encoder {
             8 => self.encode_raw_planes(
                 width,
                 height,
-                |x, y| rgb_to_8_bit_ycbcr(px(x, y).rgb(), 255.),
-                Some(|x, y| px(x, y).a),
+                |x, y| rgb_to_8_bit_ycbcr(px(x, y).rgb(), in_max),
+                Some(|x, y| alpha8(px(x, y).a)),
             ),
             10 | 12 => self.encode_raw_planes(
                 width,
                 height,
-                |x, y| rgb_to_16_bit_ycbcr(px(x, y).rgb(), 255., self.bit_depth),
-                Some(|x, y| bitshift_16_bit(px(x, y).a, self.bit_depth)),
+                |x, y| rgb_to_16_bit_ycbcr(px(x, y).rgb(), in_max, self.bit_depth),
+                Some(|x, y| alpha16(px(x, y).a)),
             ),
             _ => unimplemented!(),
         }
@@ -543,18 +590,17 @@ impl Encoder {
         alpha: Option<impl Fn(usize, usize) -> P + Sync>,
     ) -> Result<EncodedImage> {
         // With an ICC profile, that says the colours; only the matrix counts.
-        let has_icc = !self.icc.is_empty();
+        let (primaries, transfer) = if self.icc.is_empty() {
+            self.color
+        } else {
+            (
+                constants::ColorPrimaries::Unspecified,
+                constants::TransferCharacteristics::Unspecified,
+            )
+        };
         let color_description = Some(ColorDescription {
-            transfer_characteristics: if has_icc {
-                TransferCharacteristics::Unspecified
-            } else {
-                TransferCharacteristics::SRGB
-            },
-            color_primaries: if has_icc {
-                ColorPrimaries::Unspecified
-            } else {
-                ColorPrimaries::BT709 // sRGB-compatible
-            },
+            transfer_characteristics: av1_transfer(transfer),
+            color_primaries: av1_primaries(primaries),
             matrix_coefficients: MatrixCoefficients::BT601,
         });
 
@@ -670,16 +716,8 @@ impl Encoder {
         aviffy
             .set_matrix_coefficients(constants::MatrixCoefficients::Bt601)
             .set_premultiplied_alpha(false)
-            .set_color_primaries(if has_icc {
-                constants::ColorPrimaries::Unspecified
-            } else {
-                constants::ColorPrimaries::Bt709
-            })
-            .set_transfer_characteristics(if has_icc {
-                constants::TransferCharacteristics::Unspecified
-            } else {
-                constants::TransferCharacteristics::Srgb
-            })
+            .set_color_primaries(primaries)
+            .set_transfer_characteristics(transfer)
             .set_icc(self.icc.clone())
             .set_level(level.0)
             .set_exif(self.exif.clone())
@@ -714,6 +752,43 @@ impl Encoder {
             _color_byte_size: byte_size(&color_tiles),
             _alpha_byte_size: alpha_tiles.as_deref().map_or(0, byte_size),
         })
+    }
+}
+
+/// The container's colour codes as rav1e names them.
+fn av1_primaries(p: constants::ColorPrimaries) -> ColorPrimaries {
+    use constants::ColorPrimaries as P;
+    match p {
+        P::Bt709 => ColorPrimaries::BT709,
+        P::Unspecified => ColorPrimaries::Unspecified,
+        P::Bt601 => ColorPrimaries::BT601,
+        P::Bt2020 => ColorPrimaries::BT2020,
+        P::DciP3 => ColorPrimaries::SMPTE431,
+        P::DisplayP3 => ColorPrimaries::SMPTE432,
+    }
+}
+
+#[allow(deprecated)]
+fn av1_transfer(t: constants::TransferCharacteristics) -> TransferCharacteristics {
+    use constants::TransferCharacteristics as T;
+    match t {
+        T::Bt709 => TransferCharacteristics::BT709,
+        T::Unspecified => TransferCharacteristics::Unspecified,
+        T::Bt470M => TransferCharacteristics::BT470M,
+        T::Bt470BG => TransferCharacteristics::BT470BG,
+        T::Bt601 => TransferCharacteristics::BT601,
+        T::Smpte240 => TransferCharacteristics::SMPTE240,
+        T::Linear => TransferCharacteristics::Linear,
+        T::Log => TransferCharacteristics::Log100,
+        T::LogSqrt => TransferCharacteristics::Log100Sqrt10,
+        T::Iec61966 => TransferCharacteristics::IEC61966,
+        T::Bt1361 => TransferCharacteristics::BT1361,
+        T::Srgb => TransferCharacteristics::SRGB,
+        T::Bt2020_10 => TransferCharacteristics::BT2020_10Bit,
+        T::Bt2020_12 => TransferCharacteristics::BT2020_12Bit,
+        T::Smpte2084 => TransferCharacteristics::SMPTE2084,
+        T::Smpte428 => TransferCharacteristics::SMPTE428,
+        T::Hlg => TransferCharacteristics::HLG,
     }
 }
 

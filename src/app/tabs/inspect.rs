@@ -199,7 +199,11 @@ fn box_summary(node: &FlatNode) -> String {
             format!("nclx p={primaries} t={transfer}")
         }
         BoxDetail::Pixi { depth, channels } => format!("{channels}ch {depth}bit"),
-        BoxDetail::Infe { id, item_type } => {
+        BoxDetail::Icc { profile } => format!("ICC {} bytes", profile.len()),
+        BoxDetail::Irot { turns } => format!("{}° anticlockwise", u32::from(*turns) * 90),
+        BoxDetail::Imir { axis: 0 } => "top ↔ bottom".to_owned(),
+        BoxDetail::Imir { .. } => "left ↔ right".to_owned(),
+        BoxDetail::Infe { id, item_type, .. } => {
             let t = std::str::from_utf8(item_type).unwrap_or("????");
             format!("id={id} type={t}")
         }
@@ -373,7 +377,13 @@ fn push_box_detail_lines(lines: &mut Vec<Line<'static>>, detail: &BoxDetail) {
             push_kv(lines, "channels", &channels.to_string());
             push_kv(lines, "depth", &depth.to_string());
         }
-        BoxDetail::Infe { id, item_type } => {
+        BoxDetail::Icc { profile } => {
+            push_kv(lines, "colour_type", "ICC");
+            push_kv(lines, "bytes", &profile.len().to_string());
+        }
+        BoxDetail::Irot { turns } => push_kv(lines, "quarter_turns", &turns.to_string()),
+        BoxDetail::Imir { axis } => push_kv(lines, "axis", &axis.to_string()),
+        BoxDetail::Infe { id, item_type, .. } => {
             push_kv(lines, "item_id", &id.to_string());
             push_kv(
                 lines,

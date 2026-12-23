@@ -1,4 +1,5 @@
 use crate::encoders::avif::encode::Encoder;
+use crate::encoders::avif::format::constants::{ColorPrimaries, TransferCharacteristics};
 use color_eyre::eyre::{bail, Result};
 use image::{imageops::overlay, DynamicImage, ImageBuffer, ImageFormat, ImageReader};
 use imgref::Img;
@@ -28,11 +29,19 @@ pub struct ImageFile {
     pub exif_data: Vec<u8>,
     pub xmp_data: Vec<u8>,
     pub icc_profile: Vec<u8>,
+    /// What the pixels are in without a profile; `None` is sRGB.
+    pub color: Option<(ColorPrimaries, TransferCharacteristics)>,
     pub format: ImageFormat,
     pub bitmap: DynamicImage,
     pub encoded_data: Vec<u8>,
     pub height: u32,
     pub width: u32,
+}
+
+/// Whether the pixels have more than 8 bits per channel.
+fn is_deep(image: &DynamicImage) -> bool {
+    let color = image.color();
+    color.bytes_per_pixel() > color.channel_count()
 }
 
 impl ImageFile {
@@ -65,6 +74,7 @@ impl ImageFile {
             exif_data: vec![],
             xmp_data: vec![],
             icc_profile: vec![],
+            color: None,
             bitmap: DynamicImage::new_rgba8(0, 0),
             encoded_data: vec![],
             height: 0,
@@ -77,20 +87,21 @@ impl ImageFile {
     pub fn load_image_data(&mut self, remove_alpha: bool) -> Result<()> {
         let data = fs::read(&self.metadata.path)?;
         let format = ImageFormat::from_extension(&self.metadata.extension).unwrap();
-        let mut raw_image = if format == ImageFormat::Avif {
-            crate::decoder::decode_avif(&data)?
+        let (mut raw_image, metadata) = if format == ImageFormat::Avif {
+            let image = crate::decoder::decode_avif(&data)?;
+            (image, SourceMetadata::read_avif(&data))
         } else {
             let mut decoder =
                 ImageReader::with_format(Cursor::new(&data), format).into_decoder()?;
             let metadata = SourceMetadata::read(&mut decoder, &data, format)?;
-            self.exif_data = metadata.exif;
-            self.xmp_data = metadata.xmp;
-            self.icc_profile = metadata.icc;
-            let mut image = DynamicImage::from_decoder(decoder)?;
-            image.apply_orientation(metadata.orientation);
-            image
+            (DynamicImage::from_decoder(decoder)?, metadata)
         };
         drop(data);
+        raw_image.apply_orientation(metadata.orientation);
+        self.exif_data = metadata.exif;
+        self.xmp_data = metadata.xmp;
+        self.icc_profile = metadata.icc;
+        self.color = metadata.color;
 
         let (width, height) = (raw_image.width(), raw_image.height());
 
@@ -100,15 +111,17 @@ impl ImageFile {
 
         if remove_alpha && raw_image.color().has_alpha() {
             debug!("Replacing transparent pixels with black");
-            let mut black_square = ImageBuffer::new(width, height);
-
-            for (_, _, pixel) in black_square.enumerate_pixels_mut() {
-                *pixel = image::Rgba([0, 0, 0, 255]);
-            }
-
-            overlay(&mut black_square, &raw_image, 0, 0);
-
-            raw_image = DynamicImage::ImageRgba8(black_square);
+            raw_image = if is_deep(&raw_image) {
+                let black = image::Rgba([0, 0, 0, u16::MAX]);
+                let mut square = ImageBuffer::from_pixel(width, height, black);
+                overlay(&mut square, &raw_image.to_rgba16(), 0, 0);
+                DynamicImage::ImageRgba16(square)
+            } else {
+                let black = image::Rgba([0, 0, 0, u8::MAX]);
+                let mut square = ImageBuffer::from_pixel(width, height, black);
+                overlay(&mut square, &raw_image, 0, 0);
+                DynamicImage::ImageRgba8(square)
+            };
         }
 
         self.bitmap = raw_image;
@@ -132,42 +145,45 @@ impl ImageFile {
 
         assert!(!self.bitmap.as_bytes().is_empty());
 
+        let encoder = match self.color {
+            Some((primaries, transfer)) => encoder.with_color(primaries, transfer),
+            None => encoder,
+        };
         let encoder = encoder
             .with_exif_data(self.exif_data.clone())
             .with_xmp_data(self.xmp_data.clone())
             .with_icc_profile(self.icc_profile.clone());
         let (w, h) = (self.width as usize, self.height as usize);
 
-        let transparent_rgba = if self.bitmap.color().has_alpha() {
-            let rgba = match self.bitmap.as_rgba8() {
-                Some(img) => Cow::Borrowed(img),
-                None => Cow::Owned(self.bitmap.to_rgba8()),
-            };
-            rgba.pixels().any(|p| p.0[3] != 255).then_some(rgba)
+        let has_alpha = self.bitmap.color().has_alpha();
+        self.encoded_data = if is_deep(&self.bitmap) {
+            let rgba = has_alpha
+                .then(|| self.bitmap.to_rgba16())
+                .filter(|i| i.pixels().any(|p| p.0[3] != u16::MAX));
+            if let Some(rgba) = rgba {
+                debug!("{} has transparency, encoding alpha.", self.original_name());
+                encoder.encode_rgba16(Img::new(rgba.as_rgba(), w, h))?
+            } else {
+                let rgb = self.bitmap.to_rgb16();
+                encoder.encode_rgb16(Img::new(rgb.as_rgb(), w, h))?
+            }
         } else {
-            None
-        };
-
-        self.encoded_data = if let Some(rgba) = transparent_rgba {
-            debug!("{} has transparency, encoding alpha.", self.original_name());
-            encoder.encode_rgba(Img::new(rgba.as_rgba(), w, h))?
-        } else if matches!(
-            self.bitmap,
-            DynamicImage::ImageRgb16(_)
-                | DynamicImage::ImageRgba16(_)
-                | DynamicImage::ImageLuma16(_)
-                | DynamicImage::ImageLumaA16(_)
-                | DynamicImage::ImageRgb32F(_)
-                | DynamicImage::ImageRgba32F(_)
-        ) {
-            let rgb16 = self.bitmap.to_rgb16();
-            encoder.encode_rgb16(Img::new(rgb16.as_rgb(), w, h))?
-        } else {
-            let rgb = match self.bitmap.as_rgb8() {
-                Some(img) => Cow::Borrowed(img),
-                None => Cow::Owned(self.bitmap.to_rgb8()),
-            };
-            encoder.encode_rgb(Img::new(rgb.as_rgb(), w, h))?
+            let rgba = has_alpha
+                .then(|| match self.bitmap.as_rgba8() {
+                    Some(img) => Cow::Borrowed(img),
+                    None => Cow::Owned(self.bitmap.to_rgba8()),
+                })
+                .filter(|i| i.pixels().any(|p| p.0[3] != u8::MAX));
+            if let Some(rgba) = rgba {
+                debug!("{} has transparency, encoding alpha.", self.original_name());
+                encoder.encode_rgba(Img::new(rgba.as_rgba(), w, h))?
+            } else {
+                let rgb = match self.bitmap.as_rgb8() {
+                    Some(img) => Cow::Borrowed(img),
+                    None => Cow::Owned(self.bitmap.to_rgb8()),
+                };
+                encoder.encode_rgb(Img::new(rgb.as_rgb(), w, h))?
+            }
         }
         .avif_file;
 
