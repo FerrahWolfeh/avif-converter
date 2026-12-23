@@ -8,12 +8,13 @@ AVIF Converter (v2.0) is a Rust-based toolkit for converting, inspecting, compar
 
 - **Batch Conversion**: Convert multiple images or entire directories (JPEG, PNG, WebP, BMP, AVIF)
 - **Interactive TUI**: `ratatui` interface with live per-superblock progress and terminal preview (`kitty`, `sixel`, `iTerm2`, half blocks)
-- **Comparison Viewer**: `egui`/`eframe` window (`compare` subcommand, `--view`, or `v` in the TUI) with slider, flip, amplified difference, and live encode view
+- **Comparison Viewer**: `egui`/`eframe` window (`compare` subcommand, `--view`, or `v` in the TUI) with slider, flip, amplified difference, SSIMULACRA 2 error map, and live encode view
 - **Grid AVIF Support**: Splits oversized images into an AV1 `grid` of tiles (`--grid auto|off|<tile_size>`) so hardware decoders with size limits (e.g. Android) can open them
 - **SSIMULACRA 2 Scoring**: Optional perceptual quality scoring (`--score` and in the viewer)
+- **Scripting**: `--dry-run`, `--json`, `--no-tui` with progress on stderr, `--preset` (`~/.config/avif-converter/config.toml`), `completions`, `manpages`
 - **File Watching**: Recursive directory watcher (`watch` subcommand) that auto-converts new images
 - **ComfyUI Metadata**: Reads `prompt`/`workflow` JSON from PNGs or the Python binding and writes proper Exif (private IFD0 tags for ComfyUI frontend, `ImageDescription`/`Make`/`Model`/`UserComment`/dates) and XMP tags for photo managers like Immich
-- **Source Metadata**: JPEG, WebP and PNG sources keep their Exif, XMP and RGB ICC profile; the Exif orientation is applied to the pixels
+- **Source Metadata**: JPEG, WebP, PNG and AVIF sources keep their Exif, XMP and RGB ICC profile (AVIF its `nclx` colours too); the orientation (`irot`/`imir` in AVIF) is applied to the pixels
 - **Retagging**: `retag` subcommand gives AVIFs from older versions the current ComfyUI metadata without re-encoding; reports only, unless given `--replace` or `--output-dir`
 - **Naming & Safety**: Output naming strategies (`same`, `md5`, `sha256`, `blake2`, `random`), originals kept by default (`--replace` deletes), existing outputs refused by default (`--overwrite` replaces)
 - **Early Cancellation**: Cooperative cancellation in the vendored `rav1e` loop (used by TUI `q` and Python `progress` callback exceptions)
@@ -29,9 +30,10 @@ src/
 ├── cli/              # CLI definitions
 │   ├── mod.rs        # Shared args & `EncodeArgs`
 │   ├── convert.rs    # Default conversion flow (no subcommand)
-│   └── commands/     # `watch`, `retag` and `compare` subcommands
+│   ├── presets.rs    # `--preset`
+│   └── commands/     # `watch`, `retag`, `compare`, `completions` and `manpages`
 ├── comfy/            # ComfyUI prompt graph extraction, TIFF/Exif and XMP writers
-├── core/             # Conversion pipeline and `LivePreview`
+├── core/             # Conversion pipeline, output planning and `LivePreview`
 ├── encoders/         # AVIF encoder (rav1e backend, alpha bleeding, ISOBMFF muxer, thumbnails)
 ├── exif/             # Metadata carried over from the source (Exif, XMP, ICC, orientation, PNG text)
 ├── isobmff/          # ISOBMFF box parser, Exif reader and metadata rewriter
@@ -44,6 +46,8 @@ src/
 └── utils.rs          # File discovery and thread helpers
 
 python/               # PyO3/maturin Python bindings (`avif_converter.encode`)
+tests/                # Encoder output pinned byte for byte
+vendor/ssimulacra2/   # Vendored ssimulacra2 with an error map
 vendor/rav1e/         # Vendored & pruned still-image rav1e (patches marked `avif-converter:`)
 ```
 

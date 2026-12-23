@@ -4,10 +4,9 @@ use std::sync::Mutex;
 
 use color_eyre::eyre::{eyre, Result};
 use image::{DynamicImage, GenericImageView, Pixel};
-use ssimulacra2::{
-    compute_frame_ssimulacra2, compute_frame_ssimulacra2_with_map, local_score, ColorPrimaries,
-    ErrorMap, Rgb, TransferCharacteristic,
-};
+use ssimulacra2::{compute_frame_ssimulacra2, ColorPrimaries, Rgb, TransferCharacteristic};
+#[cfg(feature = "viewer")]
+use ssimulacra2::{compute_frame_ssimulacra2_with_map, local_score, ErrorMap};
 
 /// SSIMULACRA 2 of `encoded` against `source`, both sRGB. Roughly: 90 is
 /// visually lossless, 70 high quality, 50 medium; it can go below 0.
@@ -25,12 +24,14 @@ pub fn ssimulacra2(source: &DynamicImage, encoded: &DynamicImage) -> Result<f64>
 /// The score, and for each pixel the score the image would have if all of it
 /// were as damaged as that place. This is our own way to show where the
 /// score is lost, not part of SSIMULACRA 2.
+#[cfg(feature = "viewer")]
 pub fn ssimulacra2_map(source: &DynamicImage, encoded: &DynamicImage) -> Result<(f64, Vec<f32>)> {
     let (score, map) = worst_score(source, encoded, compute_frame_ssimulacra2_with_map)?;
     Ok((score, local_scores(&map)))
 }
 
 /// Adds the scales up at full size, smoothly, and turns errors into scores.
+#[cfg(feature = "viewer")]
 fn local_scores(map: &ErrorMap) -> Vec<f32> {
     let Some(full) = map.scales.first() else {
         return vec![];
@@ -161,6 +162,7 @@ mod tests {
         assert!((score - 100.0).abs() < 1e-6, "score = {score}");
     }
 
+    #[cfg(feature = "viewer")]
     #[test]
     fn map_shows_where_the_damage_is() {
         let src = gradient(|_| 255);

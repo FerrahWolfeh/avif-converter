@@ -25,4 +25,12 @@ package() {
   strip target/release/avif-converter
 
   install -Dm755 target/release/avif-converter "${pkgdir}/usr/bin/avif-converter"
+
+  local share="${pkgdir}/usr/share"
+  install -d "$share/bash-completion/completions" "$share/zsh/site-functions" \
+    "$share/fish/vendor_completions.d"
+  target/release/avif-converter completions bash >"$share/bash-completion/completions/avif-converter"
+  target/release/avif-converter completions zsh >"$share/zsh/site-functions/_avif-converter"
+  target/release/avif-converter completions fish >"$share/fish/vendor_completions.d/avif-converter.fish"
+  target/release/avif-converter manpages "$share/man/man1"
 }

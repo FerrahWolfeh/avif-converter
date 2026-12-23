@@ -45,7 +45,8 @@ pub struct Convert {
     pub score: bool,
 
     /// Open a window that shows the encode as it goes, then compares the
-    /// result with the original. One file only; skips the TUI.
+    /// result with the original. With several files it moves on to the next
+    /// one encoding as each finishes. Skips the TUI.
     #[cfg(feature = "viewer")]
     #[clap(long, default_value_t = false, conflicts_with = "dry_run")]
     pub view: bool,
@@ -141,10 +142,6 @@ impl Convert {
         if self.dry_run {
             return self.print_plan(&files, &opts);
         }
-        #[cfg(feature = "viewer")]
-        if self.view && files.len() != 1 {
-            color_eyre::eyre::bail!("--view takes one file, not {}", files.len());
-        }
 
         let total_files = files.len();
         if !self.quiet && !self.json {
@@ -234,13 +231,14 @@ impl Convert {
         Ok(())
     }
 
-    /// Encodes one file with the viewer open: live while it encodes, the
-    /// comparison once the AVIF is saved. The window runs on this thread;
+    /// Encodes with the viewer open: each file live while it encodes, and the
+    /// comparison once there's no other to move on to. The window runs on this thread;
     /// the terminal report goes on as usual.
     #[cfg(feature = "viewer")]
     fn run_with_window(&self, files: Vec<PathBuf>, mut opts: EncodeOpts) -> Result<()> {
-        use crate::viewer::{self, Request};
+        use crate::viewer;
 
+        let total_files = files.len();
         opts.preview = true;
         let (tx, rx) = mpsc::channel::<ConvEvent>();
         std::thread::spawn(move || run_pipeline(files, opts, tx));
@@ -251,30 +249,16 @@ impl Convert {
         let (success, total_orig, total_enc) = std::thread::scope(|s| {
             // The senders move in, so they close when the report ends.
             let reporter = s.spawn(move || {
-                report(rx, style, 1, |event| match event {
-                    ConvEvent::Begin {
-                        path,
-                        preview: Some(preview),
-                        ..
-                    } => {
-                        let _ = first_tx.send(Request::Live {
-                            original: path.clone(),
-                            preview: preview.clone(),
-                        });
-                    }
-                    // The window moves on to the file, unless the source
-                    // was removed (--replace): the live picture is the same.
-                    ConvEvent::Done {
-                        path,
-                        output: Some(output),
-                        ..
-                    } if path.is_file() => {
-                        let _ = next_tx.send(Request::Files {
-                            original: path.clone(),
-                            encoded: output.clone(),
-                        });
-                    }
-                    _ => {}
+                let mut following = Following::default();
+                let mut first_tx = Some(first_tx);
+                report(rx, style, total_files, |event| {
+                    let Some(request) = following.next(event) else {
+                        return;
+                    };
+                    let _ = match first_tx.take() {
+                        Some(tx) => tx.send(request),
+                        None => next_tx.send(request),
+                    };
                 })
             });
             // No Begin means the encode never started; its error is printed.
@@ -285,7 +269,7 @@ impl Convert {
             }
             reporter.join().expect("report thread panicked")
         });
-        self.finish(success, 1, total_orig, total_enc)
+        self.finish(success, total_files, total_orig, total_enc)
     }
 
     fn finish(
@@ -312,6 +296,56 @@ impl Convert {
             color_eyre::eyre::bail!("{failed} of {total_files} file(s) failed");
         }
         Ok(())
+    }
+}
+
+/// What `--view` shows as a run goes on.
+#[cfg(feature = "viewer")]
+#[derive(Default)]
+struct Following {
+    /// The file whose encode is shown.
+    shown: Option<PathBuf>,
+    /// The others being encoded, oldest first.
+    waiting: Vec<(PathBuf, Arc<crate::core::preview::LivePreview>)>,
+}
+
+#[cfg(feature = "viewer")]
+impl Following {
+    /// What to show after `event`, if that changes.
+    fn next(&mut self, event: &ConvEvent) -> Option<crate::viewer::Request> {
+        use crate::viewer::Request;
+        let (path, output) = match event {
+            ConvEvent::Begin { path, preview, .. } => {
+                self.waiting.push((path.clone(), preview.clone()?));
+                return self.move_on();
+            }
+            ConvEvent::Done { path, output, .. } => (path, output.as_ref()),
+            ConvEvent::Error { path, .. } | ConvEvent::Cancelled { path } => (path, None),
+            ConvEvent::Finished { .. } => return None,
+        };
+        self.waiting.retain(|(p, _)| p != path);
+        if self.shown.as_ref() != Some(path) {
+            return None;
+        }
+        self.shown = None;
+        // With nothing else encoding, the saved file, unless the source was
+        // removed (--replace): the live picture is the same.
+        self.move_on().or_else(|| {
+            Some(Request::Files {
+                original: path.is_file().then(|| path.clone())?,
+                encoded: output?.clone(),
+            })
+        })
+    }
+
+    /// The next encode, if none is shown.
+    fn move_on(&mut self) -> Option<crate::viewer::Request> {
+        if self.shown.is_some() || self.waiting.is_empty() {
+            return None;
+        }
+        let (original, preview) = self.waiting.remove(0);
+        self.shown = Some(original.clone());
+        Some(crate::viewer::Request::Live { original, preview })
     }
 }
 
@@ -553,4 +587,47 @@ fn delta_str(orig: u64, enc: u64, decimals: usize) -> String {
     format!("{delta:+.decimals$}%")
         .if_supports_color(Stream::Stdout, |t| t.style(style))
         .to_string()
+}
+
+#[cfg(all(test, feature = "viewer"))]
+mod tests {
+    use super::*;
+    use crate::viewer::Request;
+
+    #[test]
+    fn the_window_follows_the_queue() {
+        // The sources must exist to be compared with.
+        let path = |name: &str| Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
+        let (a, b, c) = (path("Cargo.toml"), path("Cargo.lock"), path("LICENSE"));
+        let begin = |path: &PathBuf| ConvEvent::Begin {
+            path: path.clone(),
+            progress: Default::default(),
+            preview: Some(Default::default()),
+        };
+        let done = |path: &PathBuf| ConvEvent::Done {
+            path: path.clone(),
+            output: Some(path.with_extension("avif")),
+            orig_size: 1,
+            enc_size: 1,
+            elapsed: Duration::ZERO,
+            score: None,
+        };
+        let mut following = Following::default();
+        let mut next = |event| match following.next(&event) {
+            Some(Request::Live { original, .. }) => Some(("live", original)),
+            Some(Request::Files { original, .. }) => Some(("files", original)),
+            None => None,
+        };
+        assert_eq!(next(begin(&a)), Some(("live", a.clone())));
+        assert_eq!(next(begin(&b)), None);
+        assert_eq!(next(begin(&c)), None);
+        // One in the background ends: nothing changes.
+        assert_eq!(next(done(&b)), None);
+        assert_eq!(next(done(&a)), Some(("live", c.clone())));
+        assert_eq!(next(done(&c)), Some(("files", c.clone())));
+        // A file that starts later takes over from a finished one.
+        assert_eq!(next(begin(&b)), Some(("live", b.clone())));
+        let error = "x".to_owned();
+        assert_eq!(next(ConvEvent::Error { path: b, error }), None);
+    }
 }
