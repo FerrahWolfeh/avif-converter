@@ -9,10 +9,9 @@ use std::{
     fs,
     io::Cursor,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::{exif::SourceMetadata, name_fun::Name};
+use crate::{exif::SourceMetadata, name_fun::Name, utils::write_atomic};
 
 #[derive(Debug, Clone)]
 pub struct FileMetadata {
@@ -206,25 +205,7 @@ impl ImageFile {
             );
         }
 
-        // Write a temporary file beside the target, then rename it over: the
-        // target is never half written, and the rename stays on one
-        // filesystem.
-        let target_dir = match target_path.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-            _ => PathBuf::from("."),
-        };
-        static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-        fs::create_dir_all(&target_dir)?;
-        let temp_file_path = target_dir.join(format!(
-            ".{fname}.{}.{}.avif.tmp",
-            std::process::id(),
-            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::write(&temp_file_path, &self.encoded_data)?;
-        if let Err(e) = fs::rename(&temp_file_path, &target_path) {
-            let _ = fs::remove_file(&temp_file_path);
-            return Err(e.into());
-        }
+        write_atomic(&target_path, &self.encoded_data, |_| Ok(()))?;
 
         if replace {
             // Remove the original, unless the AVIF was written over it.

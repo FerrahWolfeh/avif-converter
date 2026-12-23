@@ -4,12 +4,15 @@ use color_eyre::Result;
 
 #[cfg(feature = "viewer")]
 pub mod compare;
+pub mod retag;
 pub mod watch;
 
 #[derive(Debug, Subcommand, Clone)]
 pub enum Commands {
     /// Watch a directory for new images and convert them automatically (daemon mode)
     Watch(Watch),
+    /// Fix the metadata of AVIFs made from ComfyUI images, without re-encoding
+    Retag(retag::Retag),
     /// Compare an image with its AVIF in a window
     #[cfg(feature = "viewer")]
     Compare(compare::Compare),

@@ -47,6 +47,7 @@ fn main() -> ExitCode {
 fn run(args: Args) -> Result<()> {
     match args.command {
         Some(Commands::Watch(watch)) => watch.run()?,
+        Some(Commands::Retag(retag)) => retag.run()?,
         #[cfg(feature = "viewer")]
         Some(Commands::Compare(compare)) => compare.run()?,
         None => {

@@ -1,4 +1,5 @@
 pub mod exif_reader;
+pub mod rewrite;
 
 use std::borrow::Cow;
 use std::path::Path;
@@ -274,6 +275,16 @@ pub fn coded_images(data: &[u8]) -> Result<CodedAvif<'_>, String> {
             .map(|id| items.coded(id, data))
             .transpose()?,
     })
+}
+
+/// The TIFF data of the file's Exif item, if it has one.
+pub fn exif_tiff(data: &[u8]) -> Result<Option<&[u8]>, String> {
+    let root_boxes = walk_box_list(data, 0, data.len());
+    let meta = root_boxes
+        .iter()
+        .find(|n| &n.fourcc == b"meta")
+        .ok_or("not an AVIF (no meta box)")?;
+    Ok(MetaItems::collect(meta).exif_payload(data))
 }
 
 // ─── Box walking ─────────────────────────────────────────────────────────────
@@ -778,7 +789,7 @@ impl<'a> MetaItems<'a> {
 
     /// The TIFF data of the first `Exif` item, if it is stored as a single
     /// extent in the file (construction method 0).
-    fn exif_payload(&self, data: &'a [u8]) -> Option<&'a [u8]> {
+    fn exif_payload<'d>(&self, data: &'d [u8]) -> Option<&'d [u8]> {
         let (id, _) = self.infos.iter().find(|(_, t)| t == b"Exif")?;
         let loc = self.locations.iter().find(|l| l.item_id == *id)?;
         if loc.construction_method != 0 || loc.extents.len() != 1 {

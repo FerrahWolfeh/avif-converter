@@ -1,4 +1,7 @@
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use walkdir::WalkDir;
 
@@ -34,9 +37,41 @@ pub fn parse_files(paths: &[PathBuf], depth: Option<usize>) -> Vec<ImageFile> {
     files
 }
 
-fn is_avif(path: &std::path::Path) -> bool {
+fn is_avif(path: &Path) -> bool {
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("avif"))
+}
+
+/// Writes a temporary file beside `target`, then renames it over: the target
+/// is never half written, and the rename stays on one filesystem. `finish`
+/// can set the file's times or permissions before the rename.
+pub fn write_atomic(
+    target: &Path,
+    data: &[u8],
+    finish: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<()> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let dir = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(dir)?;
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    let temp = dir.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = File::create(&temp)
+        .and_then(|mut file| {
+            file.write_all(data)?;
+            finish(&file)
+        })
+        .and_then(|()| fs::rename(&temp, target));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 /// Thread count to use: `num` if non-zero, otherwise all available cores.

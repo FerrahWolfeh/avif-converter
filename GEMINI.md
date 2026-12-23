@@ -14,6 +14,7 @@ AVIF Converter (v2.0) is a Rust-based toolkit for converting, inspecting, compar
 - **File Watching**: Recursive directory watcher (`watch` subcommand) that auto-converts new images
 - **ComfyUI Metadata**: Reads `prompt`/`workflow` JSON from PNGs or the Python binding and writes proper Exif (private IFD0 tags for ComfyUI frontend, `ImageDescription`/`Make`/`Model`/`UserComment`/dates) and XMP tags for photo managers like Immich
 - **Source Metadata**: JPEG, WebP and PNG sources keep their Exif, XMP and RGB ICC profile; the Exif orientation is applied to the pixels
+- **Retagging**: `retag` subcommand gives AVIFs from older versions the current ComfyUI metadata without re-encoding; reports only, unless given `--replace` or `--output-dir`
 - **Naming & Safety**: Output naming strategies (`same`, `md5`, `sha256`, `blake2`, `random`), originals kept by default (`--replace` deletes), existing outputs refused by default (`--overwrite` replaces)
 - **Early Cancellation**: Cooperative cancellation in the vendored `rav1e` loop (used by TUI `q` and Python `progress` callback exceptions)
 - **Desktop Notifications**: Optional notifications upon completion (`-N`/`--notify`)
@@ -28,12 +29,12 @@ src/
 ├── cli/              # CLI definitions
 │   ├── mod.rs        # Shared args & `EncodeArgs`
 │   ├── convert.rs    # Default conversion flow (no subcommand)
-│   └── commands/     # `watch` and `compare` subcommands
+│   └── commands/     # `watch`, `retag` and `compare` subcommands
 ├── comfy/            # ComfyUI prompt graph extraction, TIFF/Exif and XMP writers
 ├── core/             # Conversion pipeline and `LivePreview`
 ├── encoders/         # AVIF encoder (rav1e backend, alpha bleeding, ISOBMFF muxer, thumbnails)
 ├── exif/             # Metadata carried over from the source (Exif, XMP, ICC, orientation, PNG text)
-├── isobmff/          # ISOBMFF box parser and Exif reader
+├── isobmff/          # ISOBMFF box parser, Exif reader and metadata rewriter
 ├── viewer/           # `egui` comparison window
 ├── decoder.rs        # AVIF decoder (single & grid, I400/I420/I422/I444) using `dav1d`
 ├── image_file.rs     # Image loading, alpha handling, encoding, atomic saving
@@ -91,6 +92,10 @@ avif-converter --view input.png
 
 # Compare an existing source image with its AVIF
 avif-converter compare original.png output.avif
+
+# Fix the metadata of old ComfyUI AVIFs: see what would change, then do it
+avif-converter retag /path/to/avifs/
+avif-converter retag --replace /path/to/avifs/
 
 # Watch a directory for new images (options go after the subcommand)
 avif-converter watch -q 80 /path/to/images/
